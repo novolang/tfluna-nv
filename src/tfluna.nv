@@ -1,0 +1,581 @@
+// tfluna — Benewake's TF-Luna and TFmini-S lidar rangefinders on a UART, and
+// the TF-Luna on I2C, as devices-nv's `Rangefinder` and `Identifiable`.
+//
+// The frames, the checksum and the status mapping are in `tfframe`; this module
+// moves them over a port.  The documents are the ones `tfframe` names, and for
+// I2C "TF-Luna Product Manual", SJ-PM-TF-Luna A05, section 6.3 (the bus, the
+// address 0x10, the timing) and Appendix III (the register table).
+//
+// The two parts compared, from those manuals:
+//
+//                      TF-Luna                    TFmini-S
+//   range              0.2 m to 8 m               0.1 m to 12 m
+//   supply             3.7 V to 5.2 V             5 V (+-0.1 V)
+//   data frame         9 bytes, cm or mm          9 bytes, cm or mm
+//   output rate        1 to 250 Hz, 500 / n       1 to 1000 Hz, 1000 / n
+//   weak return        distance 0 (dummy)         distance 65535
+//   interface          UART, or I2C (pin 5 low)   UART; I2C only after the
+//                                                 switch command 5A 05 0A 01 SU,
+//                                                 in the command-frame form
+//                                                 this package does not drive
+//
+// What the driver does about the pitfalls the manuals and the reference code
+// leave (the rest are in `tfframe`):
+//
+//   - The I2C register block is read in one transaction.  The Rust crate
+//     tf-luna 0.1.0 reads the distance, amplitude, temperature, tick and error
+//     with five transactions, so two results of different measurements can be
+//     mixed; the manual says reading while the sensor updates the registers
+//     "may cause an error".
+//   - The TF-Luna's I2C temperature register is "Unit: 0.01 Celsius" in the
+//     register table, where the UART frame is Temp / 8 - 256.  tf-luna 0.1.0
+//     applies the UART formula to the register.  The register table is followed.
+//   - After a write the sensor needs time: 100 ms before a read back (A05,
+//     section 6.3).  Every I2C setter waits it.
+//   - The TFmini-S needs a save after a restore for the restore to hold (the
+//     TFmini-S User Manual, Attachment 2), and 1 s after a save.  `restore`
+//     and `save` do both.
+//   - A save-and-reboot is how an I2C address change takes effect; the driver
+//     is then at the old address, and the caller attaches again.
+//
+// Not implemented: the amplitude threshold and dummy distance, the distance
+// limits, the on/off (pin 6) mode, the filters, the dual-frequency switch, the
+// timestamp and device-ID output formats, the PIX text format, the serial
+// number, the full version string, the ultra-low power mode over the UART, and
+// the TFmini-S's command-frame I2C protocol.
+
+use embedded_hal.{ BoardUart, BoardI2c, BoardTimer, I2cBus, Timer, UartRx, UartTx }
+use dev_bus.{ DeviceWiring, DevBytes }
+use dev_range.{ RangeReading, Rangefinder }
+use dev_id.{ DeviceId, Identifiable }
+use tfframe
+use tfframe.{ TfBytes, TfReader, TfSample }
+
+// The serial settings of both parts (TF-Luna A05, section 6.2).
+let BAUD = 115200
+
+// The waits, in microseconds.  A command is answered within 100 ms (A05,
+// section 6.3, for the write-then-read gap); a save or a restore needs 1 s
+// (TFmini-S A01, notes 3 and 4 of Table 12); a data frame is waited for 1.2 s,
+// which is longer than the 1 s the slowest rate, 1 Hz, takes.
+let CMD_WAIT_US  = 100000
+let SAVE_WAIT_US = 1000000
+let READ_WAIT_US = 1200000
+
+// The I2C bus: 400 kHz at most (A05, section 6.3), the address 0x10, and the
+// time the sensor takes after a write.
+let I2C_HZ        = 400000
+let WRITE_WAIT_MS = 100
+// The TF-Luna's default I2C address.
+pub const I2C_ADDR = 0x10
+
+// The time a triggered I2C measurement is given, in microseconds.  The manual
+// states no figure for a trigger; 12 ms is the longest time it states for one
+// ranging in the ultra-low power wake-up (A05, section 6.11.2).
+let TRIGGER_US = 12000
+
+// The I2C registers (A05, Appendix III).
+let REG_BLOCK   = 0x00
+let REG_VERSION = 0x0A
+let REG_ULP     = 0x1F
+let REG_SAVE    = 0x20
+let REG_REBOOT  = 0x21
+let REG_ADDR    = 0x22
+let REG_MODE    = 0x23
+let REG_TRIGGER = 0x24
+let REG_ENABLE  = 0x25
+let REG_FPS     = 0x26
+let REG_LOW_PWR = 0x28
+let REG_RESTORE = 0x29
+let REG_SIGNAT  = 0x3C
+
+// The four ASCII bytes at 0x3C, "LUNA".
+pub const SIGNATURE = 0x4C554E41
+
+// ── The serial port ──────────────────────────────────────────────────
+
+// What the protocol needs of a serial port: a byte out, a byte in if one is
+// waiting, the clock in microseconds, and a pause in milliseconds.
+pub trait TfPort
+    fn put(self, b: Int) [hw]
+    fn take(self) -> ?Int [hw]
+    fn now_us(self) -> Int [hw]
+    fn pause_ms(self, ms: Int) [hw]
+
+// Sends the bytes of a command.
+pub fn send<P: TfPort>(p: P, var cmd: TfBytes) [hw]
+    for i in 0..cmd.len()
+        p.put(cmd[i] as Int)
+
+// Reads every byte that is waiting and puts the newest data frame among them in
+// `out`.  When no frame was among them it waits up to `timeout_us` for one.
+// Whether a frame came.
+pub fn latest<P: TfPort>(p: P, var r: TfReader, timeout_us: Int, var out: TfSample) -> Bool [hw]
+    let start = p.now_us()
+    var got = false
+    loop
+        match p.take()
+            Some(b) =>
+                if tfframe.reader_feed(var r, b) == tfframe.RD_DATA
+                    out = tfframe.sample_of(var r)
+                    got = true
+            None    =>
+                if got
+                    return true
+                if p.now_us() - start >= timeout_us
+                    return false
+
+// Sends the command `id` with the payload `value` of `n` bytes and waits up to
+// `wait_us` for the sensor's answer to that ID, skipping the data frames and
+// the answers to other commands.  The answer's payload as a number, or `None`.
+pub fn command<P: TfPort>(p: P, id: Int, value: Int, n: Int, wait_us: Int) -> ?Int [hw]
+    var out: TfBytes = Vec.new()
+    tfframe.cmd_build(var out, id, value, n)
+    send(p, var out)
+    var r = tfframe.reader_new()
+    let start = p.now_us()
+    loop
+        match p.take()
+            Some(b) =>
+                if tfframe.reader_feed(var r, b) == tfframe.RD_RESP
+                    if tfframe.resp_id(var r) == id
+                        return Some(tfframe.resp_value(var r))
+            None    =>
+                if p.now_us() - start >= wait_us
+                    return None
+
+// Whether `answer` is a success status: the answer to save, restore and reset
+// holds a status, 0 for success.
+fn status_ok(answer: ?Int) -> Bool
+    match answer
+        Some(v) => v == 0
+        None    => false
+
+// The firmware version, `major << 16 | minor << 8 | revision`, or `None`.
+pub fn version_of<P: TfPort>(p: P) -> ?Int [hw]
+    command(p, tfframe.ID_VERSION, 0, 0, CMD_WAIT_US)
+
+// Sets the output rate in hertz, 0 for trigger mode: whether the sensor
+// answered with the rate set.  A rate the chip does not take is refused
+// without sending.
+pub fn rate_set<P: TfPort>(p: P, chip: Int, hz: Int) -> Bool [hw]
+    if not tfframe.freq_ok(chip, hz)
+        return false
+    match command(p, tfframe.ID_FREQ, hz, 2, CMD_WAIT_US)
+        Some(v) => v == hz
+        None    => false
+
+// Sets the data frame's distance unit, millimetres or centimetres: whether the
+// sensor answered with the format set.
+pub fn format_set<P: TfPort>(p: P, mm: Bool) -> Bool [hw]
+    var f = tfframe.FORMAT_CM
+    if mm
+        f = tfframe.FORMAT_MM
+    match command(p, tfframe.ID_FORMAT, f, 1, CMD_WAIT_US)
+        Some(v) => v == f
+        None    => false
+
+// Enables or disables the data output: whether the sensor answered.
+pub fn output_set<P: TfPort>(p: P, on: Bool) -> Bool [hw]
+    var v = 0
+    if on
+        v = 1
+    match command(p, tfframe.ID_OUTPUT, v, 1, CMD_WAIT_US)
+        Some(a) => a == v
+        None    => false
+
+// Asks for one measurement in trigger mode (rate 0).  The data frame comes
+// back on the line; `latest` reads it.
+pub fn trigger_send<P: TfPort>(p: P) [hw]
+    var out: TfBytes = Vec.new()
+    tfframe.cmd_build(var out, tfframe.ID_TRIGGER, 0, 0)
+    send(p, var out)
+
+// Sets the baud rate: whether the sensor answered, at the old rate, with the new
+// one.  The rate takes hold when it is saved and the UART is opened at it;
+// both are the caller's.
+pub fn baud_set<P: TfPort>(p: P, baud: Int) -> Bool [hw]
+    match command(p, tfframe.ID_BAUD, baud, 4, CMD_WAIT_US)
+        Some(v) => v == baud
+        None    => false
+
+// Saves the settings in force, and waits the second the TFmini-S manual asks
+// for: whether the sensor answered success.
+pub fn save<P: TfPort>(p: P) -> Bool [hw]
+    let ok = status_ok(command(p, tfframe.ID_SAVE, 0, 0, SAVE_WAIT_US))
+    p.pause_ms(1000)
+    ok
+
+// Restores the factory settings and saves them, since on the TFmini-S the
+// restore holds only after a save: whether both were answered success.
+pub fn restore<P: TfPort>(p: P) -> Bool [hw]
+    if not status_ok(command(p, tfframe.ID_RESTORE, 0, 0, SAVE_WAIT_US))
+        return false
+    save(p)
+
+// Resets the sensor: whether it answered success.
+pub fn reset<P: TfPort>(p: P) -> Bool [hw]
+    status_ok(command(p, tfframe.ID_RESET, 0, 0, CMD_WAIT_US))
+
+// Switches a TFmini-S from UART to its I2C mode (the User Manual's
+// "Communication interface setup", `5A 05 0A 01 SU`).  The sensor sends no
+// answer and the UART is dead afterwards; the I2C command protocol is not
+// implemented here.
+pub fn i2c_mode_send<P: TfPort>(p: P) [hw]
+    var out: TfBytes = Vec.new()
+    tfframe.cmd_build(var out, tfframe.ID_I2C_MODE, 1, 1)
+    send(p, var out)
+
+// Starts a measurement: in trigger mode the trigger is sent; in continuous mode
+// the sensor is already measuring.  Either way the answer is 0, the time still
+// to wait, since `read_of` waits for the frame.
+pub fn start_of<P: TfPort>(p: P, triggered: Bool) -> Int [hw]
+    if triggered
+        trigger_send(p)
+    0
+
+// The newest data frame, with the status the manuals' abnormal values mean, or
+// `None` when the sensor sent none in 1.2 s.
+pub fn read_of<P: TfPort>(p: P, chip: Int, unit_mm: Bool) -> ?RangeReading [hw]
+    var r = tfframe.reader_new()
+    var s = TfSample { dist: 0, strength: 0, temp: 0 }
+    if not latest(p, var r, READ_WAIT_US, var s)
+        return None
+    Some(tfframe.reading_of(chip, s, unit_mm))
+
+// The firmware version as an ID: neither part has an identification register
+// on the UART, so `who` is the version, `major << 16 | minor << 8 | revision`.
+pub fn uart_id<P: TfPort>(p: P) -> ?DeviceId [hw]
+    match version_of(p)
+        Some(v) => Some(DeviceId { who: v, rev: None })
+        None    => None
+
+// ── The sensor on a board's UART ─────────────────────────────────────
+
+// A TF-Luna or TFmini-S on the board's UART and timer.  `chip` is
+// `tfframe.CHIP_LUNA` or `CHIP_MINI_S`.  `unit_mm` says the sensor is in the
+// millimetre format; `triggered` says it is in trigger mode (rate 0), so a
+// measurement is asked for.  The value holds no state a call changes, so the
+// `Rangefinder` methods take a plain `self`; a program that changes the sensor's
+// format or mode builds the value again with `with_mm` or `with_trigger`.
+pub @value
+struct TfUart
+    uart: BoardUart
+    timer: BoardTimer
+    chip: Int
+    unit_mm: Bool
+    triggered: Bool
+
+impl TfPort for TfUart
+    fn put(self, b: Int) [hw]
+        self.uart.write_byte(b)
+
+    fn take(self) -> ?Int [hw]
+        self.uart.try_read_byte()
+
+    fn now_us(self) -> Int [hw]
+        self.timer.ticks_us()
+
+    fn pause_ms(self, ms: Int) [hw]
+        self.timer.delay_ms(ms)
+
+impl TfUart
+    // A TF-Luna on the UART, in the factory state: centimetres, 100 Hz.
+    fn luna(uart: BoardUart, timer: BoardTimer) -> TfUart
+        TfUart { uart: uart,
+            timer: timer,
+            chip: tfframe.CHIP_LUNA,
+            unit_mm: false,
+            triggered: false }
+
+    // A TFmini-S on the UART, in the factory state.
+    fn mini_s(uart: BoardUart, timer: BoardTimer) -> TfUart
+        TfUart { uart: uart,
+            timer: timer,
+            chip: tfframe.CHIP_MINI_S,
+            unit_mm: false,
+            triggered: false }
+
+    // The sensor as one that sends millimetres (`on`) or centimetres.
+    fn with_mm(self, on: Bool) -> TfUart
+        TfUart { uart: self.uart,
+            timer: self.timer,
+            chip: self.chip,
+            unit_mm: on,
+            triggered: self.triggered }
+
+    // The sensor as one in trigger mode (`on`) or in continuous mode.
+    fn with_trigger(self, on: Bool) -> TfUart
+        TfUart { uart: self.uart,
+            timer: self.timer,
+            chip: self.chip,
+            unit_mm: self.unit_mm,
+            triggered: on }
+
+    // Opens the UART at 115200 8N1 and reads the firmware version: whether the
+    // sensor answered.
+    fn begin(self) -> Bool [hw]
+        self.uart.init(BAUD)
+        version_of(self) != None
+
+    fn rate(self, hz: Int) -> Bool [hw]
+        rate_set(self, self.chip, hz)
+
+    fn format_mm(self, mm: Bool) -> Bool [hw]
+        format_set(self, mm)
+
+    fn output(self, on: Bool) -> Bool [hw]
+        output_set(self, on)
+
+    fn baud(self, baud: Int) -> Bool [hw]
+        baud_set(self, baud)
+
+    fn save(self) -> Bool [hw]
+        save(self)
+
+    fn restore(self) -> Bool [hw]
+        restore(self)
+
+    fn reset(self) -> Bool [hw]
+        reset(self)
+
+    // Puts the newest data frame as it came in `out`: whether one arrived in
+    // 1.2 s.
+    fn sample(self, var out: TfSample) -> Bool [hw]
+        var r = tfframe.reader_new()
+        latest(self, var r, READ_WAIT_US, var out)
+
+impl Rangefinder[hw] for TfUart
+    // In trigger mode the call sends the trigger; the answer is 0 and
+    // `range_read` waits for the frame.
+    fn range_start(self) -> Int [hw]
+        start_of(self, self.triggered)
+
+    // The newest frame, with its status; `None` when none came in 1.2 s.
+    fn range_read(self) -> ?RangeReading [hw]
+        read_of(self, self.chip, self.unit_mm)
+
+    fn range_max_mm(self) -> Int [hw]
+        tfframe.max_mm(self.chip)
+
+impl Identifiable[hw] for TfUart
+    // The firmware version in `who`.
+    fn device_id(self) -> ?DeviceId [hw]
+        uart_id(self)
+
+// ── The TF-Luna on I2C ───────────────────────────────────────────────
+
+// The block at registers 0x00 to 0x09: the distance in centimetres, the
+// amplitude, the chip temperature in thousandths of a degree Celsius (the
+// register is hundredths), the sensor's millisecond tick and the error word.
+// The manual gives no bit meaning for the error word.
+pub @value
+struct LunaBlock
+    dist_cm: Int
+    amp: Int
+    temp_milli_c: Int
+    tick: Int
+    err: Int
+
+// Makes the bus ready at 400 kHz: whether the wiring has an address.
+pub fn i2c_setup<B: I2cBus>(bus: B, w: DeviceWiring) -> Bool [hw]
+    bus.init(I2C_HZ)
+    w.addr != None
+
+// The sixteen-bit little-endian value at `i` of the bytes.
+fn le16(var b: DevBytes, i: Int) -> Int
+    b[i] as Int | (b[i + 1] as Int << 8)
+
+// The temperature register as a signed count of hundredths of a degree, in
+// thousandths: the register is two's complement.
+pub fn temp_of_reg(raw: Int) -> Int
+    var v = raw
+    if v >= 0x8000
+        v = v - 0x10000
+    v * 10
+
+// Reads the block in one transaction: `None` when the sensor did not answer.
+pub fn block_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?LunaBlock [hw]
+    var b: DevBytes = Vec.new()
+    if not dev_bus.wiring_read_into(bus, w, REG_BLOCK, 10, var b)
+        return None
+    Some(LunaBlock { dist_cm: le16(var b, 0), amp: le16(var b, 2), temp_milli_c: temp_of_reg(le16(var b, 4)),
+                     tick: le16(var b, 6), err: le16(var b, 8) })
+
+// The reading a block means, with the TF-Luna's rules for a weak return and
+// the range (`tfframe.reading_of`).
+pub fn block_reading(blk: LunaBlock) -> RangeReading
+    tfframe.reading_of(tfframe.CHIP_LUNA, TfSample { dist: blk.dist_cm, strength: blk.amp, temp: 0 }, false)
+
+// One register write of one byte: whether the sensor acknowledged.
+pub fn reg_put<B: I2cBus>(bus: B, w: DeviceWiring, reg: Int, v: Int) -> Bool [hw]
+    var src: DevBytes = Vec.new()
+    let _ = src.push(v as u8)
+    dev_bus.wiring_write_from(bus, w, reg, src)
+
+// One register write of one byte, then the 100 ms the sensor takes: whether it
+// acknowledged.
+pub fn reg_set<B: I2cBus, T: Timer>(bus: B, timer: T, w: DeviceWiring, reg: Int,
+                                    v: Int) -> Bool [hw]
+    let ok = reg_put(bus, w, reg, v)
+    timer.delay_ms(WRITE_WAIT_MS)
+    ok
+
+// The signature, version and ID of the sensor: `who` is the signature "LUNA"
+// as a number, `rev` the version `major << 16 | minor << 8 | revision`, or
+// `None` when the version could not be read.  The signature is what tells the
+// part, so a bus with another part at 0x10 answers a `who` that is not
+// `SIGNATURE`.
+pub fn id_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?DeviceId [hw]
+    var s: DevBytes = Vec.new()
+    if not dev_bus.wiring_read_into(bus, w, REG_SIGNAT, 4, var s)
+        return None
+    let who = (s[0] as Int << 24) | (s[1] as Int << 16) | (s[2] as Int << 8) | s[3] as Int
+    var v: DevBytes = Vec.new()
+    if not dev_bus.wiring_read_into(bus, w, REG_VERSION, 3, var v)
+        return Some(DeviceId { who: who, rev: None })
+    let ver = (v[2] as Int << 16) | (v[1] as Int << 8) | v[0] as Int
+    Some(DeviceId { who: who, rev: Some(ver) })
+
+// Sets the output rate, 1 to 250 Hz and 500 / n: whether the sensor
+// acknowledged.  A rate the sensor does not take is refused without a write.
+pub fn fps_set<B: I2cBus, T: Timer>(bus: B, timer: T, w: DeviceWiring, hz: Int) -> Bool [hw]
+    if hz < 1 or not tfframe.freq_ok(tfframe.CHIP_LUNA, hz)
+        return false
+    var src: DevBytes = Vec.new()
+    let _ = src.push((hz & 0xFF) as u8)
+    let _ = src.push(((hz >> 8) & 0xFF) as u8)
+    let ok = dev_bus.wiring_write_from(bus, w, REG_FPS, src)
+    timer.delay_ms(WRITE_WAIT_MS)
+    ok
+
+// Sets the I2C address, 0x08 to 0x77, saves it and reboots the sensor, which
+// then answers at the new address: whether all three writes were
+// acknowledged.  A value outside the range is refused without a write.
+pub fn addr_set<B: I2cBus, T: Timer>(bus: B, timer: T, w: DeviceWiring, addr: Int) -> Bool [hw]
+    if addr < 0x08 or addr > 0x77
+        return false
+    if not reg_set(bus, timer, w, REG_ADDR, addr)
+        return false
+    if not reg_set(bus, timer, w, REG_SAVE, 1)
+        return false
+    reg_set(bus, timer, w, REG_REBOOT, 2)
+
+// Writes the ultra-low power mode on or off: the three bytes 0x01 0x01 0x02
+// (on) or 0x00 0x01 0x02 (off) at 0x1F.  Once on, the sensor sleeps and
+// ranges once for each register read; the manual says to turn it off after a
+// wake-up, no sooner than 6 ms after it.
+pub fn ultra_low_power_set<B: I2cBus, T: Timer>(bus: B, timer: T, w: DeviceWiring,
+                                                on: Bool) -> Bool [hw]
+    var src: DevBytes = Vec.new()
+    var first = 0
+    if on
+        first = 1
+    let _ = src.push(first as u8)
+    let _ = src.push(1 as u8)
+    let _ = src.push(2 as u8)
+    let ok = dev_bus.wiring_write_from(bus, w, REG_ULP, src)
+    timer.delay_ms(WRITE_WAIT_MS)
+    ok
+
+// Makes the bus ready and reads the signature: whether a TF-Luna answered.
+pub fn i2c_begin<B: I2cBus>(bus: B, w: DeviceWiring) -> Bool [hw]
+    if not i2c_setup(bus, w)
+        return false
+    match id_read(bus, w)
+        Some(id) => id.who == SIGNATURE
+        None     => false
+
+// Triggers one measurement and answers the time to wait, 12 ms; -1 when the
+// sensor did not acknowledge.
+pub fn i2c_range_start<B: I2cBus>(bus: B, w: DeviceWiring) -> Int [hw]
+    if not reg_put(bus, w, REG_TRIGGER, 1)
+        return -1
+    TRIGGER_US
+
+// The block's reading, or `None` when the sensor did not answer.
+pub fn i2c_range_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?RangeReading [hw]
+    match block_read(bus, w)
+        Some(blk) => Some(block_reading(blk))
+        None      => None
+
+// A TF-Luna on the board's I2C bus at the wiring's address, 0x10 by default.
+pub @value
+struct TfLunaI2c
+    bus: BoardI2c
+    timer: BoardTimer
+    w: DeviceWiring
+
+impl TfLunaI2c
+    // The sensor as a board's device table builds it.  Nothing is sent.
+    fn attach(bus: BoardI2c, timer: BoardTimer, w: DeviceWiring) -> TfLunaI2c
+        TfLunaI2c { bus: bus, timer: timer, w: w }
+
+    // Makes the bus ready and reads the signature: whether a TF-Luna answered.
+    fn begin(self) -> Bool [hw]
+        i2c_begin(self.bus, self.w)
+
+    // The register block, in one transaction.
+    fn sample(self) -> ?LunaBlock [hw]
+        block_read(self.bus, self.w)
+
+    // Continuous ranging (`false`) or trigger mode (`true`).
+    fn trigger_mode(self, on: Bool) -> Bool [hw]
+        var v = 0
+        if on
+            v = 1
+        reg_set(self.bus, self.timer, self.w, REG_MODE, v)
+
+    // One measurement in trigger mode.
+    fn trigger_once(self) -> Bool [hw]
+        reg_put(self.bus, self.w, REG_TRIGGER, 1)
+
+    // Turns the lidar on or off.
+    fn enable(self, on: Bool) -> Bool [hw]
+        var v = 0
+        if on
+            v = 1
+        reg_set(self.bus, self.timer, self.w, REG_ENABLE, v)
+
+    fn fps(self, hz: Int) -> Bool [hw]
+        fps_set(self.bus, self.timer, self.w, hz)
+
+    // The power-saving mode (10 Hz at most while it is on).
+    fn low_power(self, on: Bool) -> Bool [hw]
+        var v = 0
+        if on
+            v = 1
+        reg_set(self.bus, self.timer, self.w, REG_LOW_PWR, v)
+
+    fn ultra_low_power(self, on: Bool) -> Bool [hw]
+        ultra_low_power_set(self.bus, self.timer, self.w, on)
+
+    fn save(self) -> Bool [hw]
+        reg_set(self.bus, self.timer, self.w, REG_SAVE, 1)
+
+    fn reboot(self) -> Bool [hw]
+        reg_set(self.bus, self.timer, self.w, REG_REBOOT, 2)
+
+    fn restore(self) -> Bool [hw]
+        reg_set(self.bus, self.timer, self.w, REG_RESTORE, 1)
+
+    fn set_address(self, addr: Int) -> Bool [hw]
+        addr_set(self.bus, self.timer, self.w, addr)
+
+impl Rangefinder[hw] for TfLunaI2c
+    // Triggers one measurement (the sensor must be in trigger mode) and answers
+    // the time to wait, 12 ms; -1 when the sensor did not acknowledge.
+    fn range_start(self) -> Int [hw]
+        i2c_range_start(self.bus, self.w)
+
+    // The block's reading, or `None` when the sensor did not answer.
+    fn range_read(self) -> ?RangeReading [hw]
+        i2c_range_read(self.bus, self.w)
+
+    fn range_max_mm(self) -> Int [hw]
+        tfframe.max_mm(tfframe.CHIP_LUNA)
+
+impl Identifiable[hw] for TfLunaI2c
+    // The signature "LUNA" and the firmware version.
+    fn device_id(self) -> ?DeviceId [hw]
+        id_read(self.bus, self.w)

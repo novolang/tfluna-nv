@@ -1,0 +1,327 @@
+// tfframe — the serial frames of Benewake's TF-Luna and TFmini-S lidars,
+// with no bus and no clock: a frame reader that takes the caller's bytes
+// one at a time, the command frames, and the conversion of a data frame to
+// a distance with a status.
+//
+// The documents: "TF-Luna Product Manual", SJ-PM-TF-Luna A05 (Benewake,
+// manual dated 2020-07-23 in its revision table), Appendix I (the serial
+// output formats) and Appendix II (the serial communication protocol);
+// "Product Manual of TFmini-S", SJ-PM-TFmini-S A01, sections 5.3, 5.4 and
+// 7.3 (the data frame, the abnormal values, the command frame); and
+// "TFmini-S User Manual", Benewake, REV 01/04/2024, for the I2C switch
+// command and the note that a restore needs a save after it.
+//
+// The data frame is nine bytes (TF-Luna A05, Appendix I, format 1 and 3):
+//
+//   0x59 0x59 Dist_L Dist_H Amp_L Amp_H Temp_L Temp_H Checksum
+//
+// The distance is in centimetres by default and in millimetres in the
+// 9-byte/mm format; the strength is "Amp" on the TF-Luna and "Strength" on
+// the TFmini-S; the chip temperature is Temp / 8 - 256 degrees Celsius; the
+// checksum is the low eight bits of the sum of the first eight bytes.
+//
+// A command frame is (both manuals):
+//
+//   0x5A Len ID Payload... Checksum
+//
+// `Len` is the length of the whole frame including the head and the
+// checksum, 4 to 255 on the TF-Luna; the payload is little endian; the
+// checksum is the low eight bits of the sum of the bytes before it.  The
+// sensor answers a command with a frame of the same shape, the payload
+// being the value now in force or a status (0 is success).
+//
+// Pitfalls the reference code carries, and what is done here:
+//
+//   - The TF-Luna does not compare the checksum of a command by default, so
+//     the manual's examples show 0x00 in the checksum position.  A frame
+//     with a wrong checksum is accepted until the comparison is switched on
+//     (ID 0x08), and then silently ignored.  `cmd_build` always writes the
+//     right checksum, so a command works in both states.
+//   - Benewake's Arduino examples read nine bytes after a header and drop the
+//     whole frame when the checksum fails, so a header byte inside the
+//     dropped bytes is lost and the reader is out of step for a whole frame.
+//     `reader_feed` drops one byte at a time instead, until the front of the
+//     buffer is a header again, so it is back in step after one bad byte.
+//   - A UART that has run for a while holds old frames.  `latest` reads every
+//     byte that is waiting and answers the newest frame, not the first.
+//   - Every wait here has a limit.  The Arduino examples loop until a frame
+//     arrives and so never return when the sensor is not connected.
+//   - The distance of a weak return is a sentinel and not a measurement: 0 on
+//     the TF-Luna (its dummy distance, the register is configurable) and
+//     65535 (-1) on the TFmini-S, with 65534 for a saturated signal and
+//     65532 for saturating ambient light (TFmini-S A01, Table 8).
+//   - Command and data frames share the line in continuous mode: a response
+//     is looked for among data frames, and `reader_feed` answers which kind
+//     arrived.
+
+use dev_range.{ RangeReading, RangeStatus }
+
+// A frame's bytes: a data frame is nine, the longest response in the manuals
+// is the 29 bytes of the full version string, and 32 holds them with room.
+pub alias TfBytes = Vec[u8; 32]
+
+// The chips of the family.
+// The chip number of a TF-Luna.
+pub const CHIP_LUNA = 0
+// The chip number of a TFmini-S.
+pub const CHIP_MINI_S = 1
+
+// What `reader_feed` answers.
+// `reader_feed` answer: the byte completed no frame.
+pub const RD_NONE = 0
+// `reader_feed` answer: the byte completed a data frame.
+pub const RD_DATA = 1
+// `reader_feed` answer: the byte completed a command response.
+pub const RD_RESP = 2
+
+// The heads.
+let HEAD_DATA = 0x59
+let HEAD_CMD  = 0x5A
+
+// The frame lengths.
+// The length of a data frame in bytes.
+pub const DATA_LEN = 9
+// The longest frame the reader holds, in bytes.
+pub const MAX_FRAME = 32
+
+// The command IDs both chips share (TF-Luna A05, Appendix II; TFmini-S A01,
+// Table 12).
+// Command ID: the firmware version.
+pub const ID_VERSION = 0x01
+// Command ID: reset the sensor.
+pub const ID_RESET = 0x02
+// Command ID: the output frequency, 0 for trigger mode.
+pub const ID_FREQ = 0x03
+// Command ID: one measurement in trigger mode.
+pub const ID_TRIGGER = 0x04
+// Command ID: the output format.
+pub const ID_FORMAT = 0x05
+// Command ID: the baud rate.
+pub const ID_BAUD = 0x06
+// Command ID: enable or disable the data output.
+pub const ID_OUTPUT = 0x07
+// Command ID: the TFmini-S interface, 0 for UART and 1 for I2C.
+pub const ID_I2C_MODE = 0x0A
+// Command ID: restore the factory settings.
+pub const ID_RESTORE = 0x10
+// Command ID: save the settings in force.
+pub const ID_SAVE = 0x11
+
+// The output formats (TF-Luna A05, ID_OUTPUT_FORMAT): the 9-byte frame with
+// the distance in centimetres, which is the default, and in millimetres.
+// Output format 1: the 9-byte frame with the distance in centimetres.
+pub const FORMAT_CM = 0x01
+// Output format 6: the 9-byte frame with the distance in millimetres.
+pub const FORMAT_MM = 0x06
+
+// The limits of a distance the sensor is specified for, in millimetres: the
+// TF-Luna's blind zone is 20 cm and its range 8 m ("0.2m~8m", Table 1); the
+// TFmini-S's blind zone is 10 cm and its range 12 m (A01, section 2.5).
+let LUNA_MIN_MM = 200
+let LUNA_MAX_MM = 8000
+let MINI_MIN_MM = 100
+let MINI_MAX_MM = 12000
+
+// Below this strength a distance is unreliable (both manuals); a strength of
+// 65535 is saturation, and the TF-Luna reports ambient-light overexposure
+// from 32768 up.
+let AMP_MIN     = 100
+let AMP_AMBIENT = 0x8000
+
+// The TFmini-S's sentinels for the distance (A01, Table 8).
+let MINI_WEAK              = 65535
+let MINI_SIGNAL_SATURATED  = 65534
+let MINI_AMBIENT_SATURATED = 65532
+
+// ── Checksum and command frames ──────────────────────────────────────
+
+// The low eight bits of the sum of the first `n` bytes of `b`.
+pub fn sum8(var b: TfBytes, n: Int) -> Int
+    var s = 0
+    for i in 0..n
+        s = s + b[i] as Int
+    s & 0xFF
+
+// Builds the command frame for `id` with the payload `value`, `n` bytes of it
+// little endian (0 to 4), in `out`.  `out` is emptied first.  The checksum is
+// the right one.
+pub fn cmd_build(var out: TfBytes, id: Int, value: Int, n: Int)
+    out.clear()
+    let _ = out.push(HEAD_CMD as u8)
+    let _ = out.push((4 + n) as u8)
+    let _ = out.push(id as u8)
+    for i in 0..n
+        let _ = out.push(((value >> (8 * i)) & 0xFF) as u8)
+    let c = sum8(var out, out.len())
+    let _ = out.push(c as u8)
+
+// Whether `hz` is a rate the chip takes: 0 is trigger mode; the TF-Luna's rate
+// is 500 / n for n from 2 to 500 (250 Hz at most), the TFmini-S's is
+// 1000 / n for a positive n (1000 Hz at most).  The manuals list the
+// rounded-down quotients, 166 Hz and 83 Hz among them.
+pub fn freq_ok(chip: Int, hz: Int) -> Bool
+    if hz == 0
+        return true
+    var base = 500
+    if chip == CHIP_MINI_S
+        base = 1000
+    if hz < 0 or hz > base
+        return false
+    let n = base / hz
+    if chip == CHIP_LUNA and n < 2
+        return false
+    base / n == hz
+
+// ── The reader ───────────────────────────────────────────────────────
+
+// The bytes of the frame being collected, and the length of the frame the
+// last call completed (it stays readable until the next byte comes in).
+pub @value
+struct TfReader
+    buf: TfBytes
+    done: Int
+
+// A reader holding nothing.
+pub fn reader_new() -> TfReader
+    TfReader { buf: Vec.new(), done: 0 }
+
+// Takes the front byte off the buffer.
+fn drop_first(var r: TfReader)
+    let n = r.buf.len()
+    for i in 1..n
+        r.buf[i - 1] = r.buf[i]
+    let _ = r.buf.pop()
+
+// The length of the frame the front of the buffer promises: -1 when more
+// bytes are needed to tell, 0 when the front is not a header.
+fn promised(var r: TfReader) -> Int
+    let n = r.buf.len()
+    if n == 0
+        return -1
+    let head = r.buf[0] as Int
+    if head == HEAD_DATA
+        if n < 2
+            return -1
+        if (r.buf[1] as Int) != HEAD_DATA
+            return 0
+        return DATA_LEN
+    if head == HEAD_CMD
+        if n < 2
+            return -1
+        let len = r.buf[1] as Int
+        if len < 4 or len > MAX_FRAME
+            return 0
+        return len
+    0
+
+// Takes one byte of the stream.  Answers `RD_DATA` when the byte completed a
+// data frame and `RD_RESP` when it completed a command response, each with a
+// right checksum; the frame is then in `r.buf` and `r.done` is its length.
+// Answers `RD_NONE` otherwise.  A byte that cannot start a frame is dropped,
+// and a frame whose checksum is wrong is dropped one byte at a time, so a
+// header inside it starts the next frame.
+pub fn reader_feed(var r: TfReader, b: Int) -> Int
+    if r.done > 0
+        r.buf.clear()
+        r.done = 0
+    let _ = r.buf.push(b as u8)
+    loop
+        let want = promised(var r)
+        if want < 0
+            return RD_NONE
+        if want == 0
+            drop_first(var r)
+            continue
+        if r.buf.len() < want
+            return RD_NONE
+        if sum8(var r.buf, want - 1) == (r.buf[want - 1] as Int)
+            r.done = want
+            if (r.buf[0] as Int) == HEAD_DATA
+                return RD_DATA
+            return RD_RESP
+        drop_first(var r)
+
+// The 16-bit little-endian word at `i` of the frame in the buffer.
+fn word(var r: TfReader, i: Int) -> Int
+    r.buf[i] as Int | (r.buf[i + 1] as Int << 8)
+
+// The three words of a data frame, as the sensor sent them.
+pub @value
+struct TfSample
+    dist: Int
+    strength: Int
+    temp: Int
+
+// The data frame the reader holds.  Only meaningful after `reader_feed`
+// answered `RD_DATA`.
+pub fn sample_of(var r: TfReader) -> TfSample
+    TfSample { dist: word(var r, 2), strength: word(var r, 4), temp: word(var r, 6) }
+
+// The response the reader holds: its ID.
+pub fn resp_id(var r: TfReader) -> Int
+    r.buf[2] as Int
+
+// The payload of the response the reader holds, as a little-endian number
+// of up to four bytes (the first four if there are more).  A version
+// response `5A 07 01 b3 b4 b5 SU` answers `b5 << 16 | b4 << 8 | b3`, which
+// is major, minor and revision.
+pub fn resp_value(var r: TfReader) -> Int
+    var n = r.done - 4
+    if n > 4
+        n = 4
+    var v = 0
+    for i in 0..n
+        v = v | (r.buf[3 + i] as Int << (8 * i))
+    v
+
+// ── Conversions ──────────────────────────────────────────────────────
+
+// The chip temperature of a data frame in thousandths of a degree Celsius:
+// Temp / 8 - 256 degrees.
+pub fn temp_milli_c(temp: Int) -> Int
+    temp * 125 - 256000
+
+// The distance of a data frame in millimetres: the frame's unit is
+// centimetres unless the sensor is set to the millimetre format.
+pub fn dist_mm(dist: Int, unit_mm: Bool) -> Int
+    if unit_mm
+        return dist
+    dist * 10
+
+// The reading a data frame means.
+//
+// TF-Luna: a strength under 100 with the dummy distance 0 is no target; a
+// distance outside 20 cm to 8 m is out of range, with no distance; a strength
+// under 100 with a distance, or from 32768 up (ambient-light overexposure),
+// is a distance with a warning, `RangeWeak`; anything else is valid.
+//
+// TFmini-S: the distance 65535 is no target, 65534 (the signal saturated)
+// is out of range, 65532 (ambient light saturated the receiver) is a
+// fault; a distance outside 10 cm to 12 m is out of range; a strength under
+// 100 with a distance is `RangeWeak`; anything else is valid.
+pub fn reading_of(chip: Int, s: TfSample, unit_mm: Bool) -> RangeReading
+    var lo = LUNA_MIN_MM
+    var hi = LUNA_MAX_MM
+    if chip == CHIP_MINI_S
+        lo = MINI_MIN_MM
+        hi = MINI_MAX_MM
+        if s.dist == MINI_WEAK
+            return RangeReading { mm: 0, status: RangeStatus.RangeNoTarget }
+        if s.dist == MINI_SIGNAL_SATURATED
+            return RangeReading { mm: 0, status: RangeStatus.RangeOutOfRange }
+        if s.dist == MINI_AMBIENT_SATURATED
+            return RangeReading { mm: 0, status: RangeStatus.RangeFault }
+    elif s.strength < AMP_MIN and s.dist == 0
+        return RangeReading { mm: 0, status: RangeStatus.RangeNoTarget }
+    let mm = dist_mm(s.dist, unit_mm)
+    if mm < lo or mm > hi
+        return RangeReading { mm: 0, status: RangeStatus.RangeOutOfRange }
+    if s.strength < AMP_MIN or chip == CHIP_LUNA and s.strength >= AMP_AMBIENT
+        return RangeReading { mm: mm, status: RangeStatus.RangeWeak }
+    RangeReading { mm: mm, status: RangeStatus.RangeValid }
+
+// The longest distance the chip is specified for, in millimetres.
+pub fn max_mm(chip: Int) -> Int
+    if chip == CHIP_MINI_S
+        return MINI_MAX_MM
+    LUNA_MAX_MM

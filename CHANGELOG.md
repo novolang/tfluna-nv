@@ -1,0 +1,44 @@
+# Changelog
+
+## 0.1.0
+
+The first release: a driver for Benewake's TF-Luna and TFmini-S lidar rangefinders.
+
+- `tfframe`: the 9-byte data frame, the command frames (`5A`, length, ID, payload,
+  checksum), a frame reader that takes one byte at a time, the rates each chip takes
+  (500 / n Hz for the TF-Luna, 1000 / n Hz for the TFmini-S), and the reading a data
+  frame means, with the distance in millimetres and a `RangeStatus`. The reader drops
+  one byte at a time after a bad checksum, so a header inside the dropped bytes
+  starts the next frame.
+- `tfluna`: `TfUart` for either chip on a UART, implementing `Rangefinder` and
+  `Identifiable`; the commands for the output frequency, the output format, the output
+  switch, the trigger, the baud rate, save, restore and reset, and the firmware version;
+  `TfLunaI2c` for the TF-Luna at address 0x10, with the register block read in one
+  transaction, the mode, trigger, enable, rate, power-mode, save, restore, reboot and
+  address registers, and the signature "LUNA" and the version as the ID.
+- The reading path takes the newest frame on the line and not the first, waits at most
+  100 ms for a command, one second for a save and 1.2 s for a frame, and sends a right
+  checksum in every command.
+- The device program `examples/range_reader.nv`, a TF-Luna reader over I2C. Built for
+  the nRF52840 DK it is 14,184 B of flash and for the nRF54LM20 DK 15,648 B.
+- Line coverage of `src/` is 100 %, measured with `tests/coverage.sh`.
+
+### Known
+
+- Hardware verification: NOT VERIFIED. No board on the bench carries either sensor.
+- The time a triggered I2C measurement takes is not stated by the TF-Luna manual;
+  `range_start` answers 12 ms, the longest time the manual states for one ranging in the
+  ultra-low power wake-up (section 6.11.2).
+- The manual gives no bit meaning for the TF-Luna's I2C error register; the driver
+  answers the word.
+- Whether the answer to a baud-rate command arrives at the old or the new rate is not
+  stated by either manual; `baud_set` waits for it at the old rate and answers whether it came.
+- Not implemented: the amplitude threshold, the dummy distance, the distance limits, the
+  on/off mode, the filters, the dual-frequency switch, the timestamp and device-ID output
+  formats, the PIX text format, the serial number and full version string, the ultra-low
+  power mode over the UART, and the TFmini-S's command-frame I2C protocol.
+- `BoardUart` is the board's console. On the Nordic DKs it is the log transport, so a
+  program that reads a UART lidar and prints needs a second serial port, which the board
+  packages do not offer. The device program uses the I2C form.
+- The `[tier]` of the manifest is `embedded`, the strictest, so the modules also check
+  at `rt` and `system`.

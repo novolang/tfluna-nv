@@ -1,0 +1,92 @@
+/* range_reader.nv: a reading loop that prints the distance a Benewake TF-Luna
+ * lidar measures over I2C, ten times a second
+ *
+ * Build:  bash tests/device_build.sh   (the package's own script)
+ *          or make this file the main of a package that depends on
+ *          tfluna-nv and run
+ *              novo build --target=nrf52840-dk src/main.nv
+ * Run:    probe-rs run --chip nRF52840_xxAA main.elf
+ *
+ * NOT a `novo run` program: it targets a board and never ends.
+ *
+ * The sensor is a TF-Luna on its breakout (Seeed 101990657, Sparkfun
+ * SEN-16951, Benewake's own board): pin 5 (Configuration Input) to ground,
+ * which selects I2C, pin 2 (SDA) and pin 3 (SCL) to the board's first I2C bus,
+ * pin 4 to ground, and pin 1 to a supply of 3.7 V to 5.2 V (the DKs' 5 V
+ * pin; the part has no polarity or overvoltage protection).  The signal level
+ * is 3.3 V.  The part answers at 0x10.  A line looks like
+ *
+ *     range 1234 mm
+ *     weak 4010 mm
+ *     out of range
+ *
+ * The program reads the sensor through devices-nv's Rangefinder trait:
+ * `range_start` triggers one measurement and answers the time it takes, and
+ * `range_read` answers the distance with its status.  The sensor is put in
+ * trigger mode first, so each read is the result of the trigger before it and
+ * not a frame of a 100 Hz stream that is up to 10 ms old.
+ *
+ * The UART form of the same parts (`TfUart`) reads the board's UART, which on
+ * the Nordic DKs is the log transport: RTT, or UARTE0 with --hci-uart=physical,
+ * where it is also the stream this program prints on.  So the device program
+ * uses the I2C form.
+ *
+ * Effects the program declares: [hw], for the I2C bus, the UART and the
+ * timer.  It allocates nothing after it starts.
+ *
+ * Boards: the nRF52840 DK and the nRF54LM20 DK build this program, and both
+ * drive I2C with a TWIM (docs/hal/README.md, "The Nordic DKs' buses").  No board
+ * on the bench carries the sensor; it has not been read on a board.
+ */
+use embedded_hal.{ BoardI2c, BoardTimer }
+use dev_range.{ RangeReading, Rangefinder }
+use dev_bus
+use tfluna.{ TfLunaI2c }
+
+// Writes `n`, 0 or more, in decimal.  Formatting into a string would
+// allocate, which @tier(embedded) refuses, so each digit goes out as a
+// byte.  An Int has at most 19 decimal digits, which bounds both loops.
+@tier(embedded)
+fn digits(n: Int) [hw]
+    var div = 1
+    for _k in 0..18
+        if div <= n / 10
+            div = div * 10
+    for _k in 0..19
+        if div > 0
+            hal.uart.write_byte(48 + n / div % 10)
+            div = div / 10
+
+// Writes the line for a reading.
+@tier(embedded)
+fn report(r: RangeReading) [hw]
+    match r.status
+        RangeValid      =>
+            hal.uart.write("range ")
+            digits(r.mm)
+            hal.uart.write(" mm\n")
+        RangeWeak       =>
+            hal.uart.write("weak ")
+            digits(r.mm)
+            hal.uart.write(" mm\n")
+        RangeOutOfRange => hal.uart.write("out of range\n")
+        RangeNoTarget   => hal.uart.write("no target\n")
+        RangeFault      => hal.uart.write("sensor fault\n")
+
+@tier(embedded)
+fn main() [hw]
+    bsp.board.init()
+    let sensor = TfLunaI2c.attach(BoardI2c { id: 0 }, BoardTimer { id: 0 }, dev_bus.wiring_i2c(0, 0x10))
+    if not sensor.begin()
+        hal.uart.write("no answer from the sensor at 0x10\n")
+    let _ = sensor.trigger_mode(true)
+    while true
+        let wait_us = sensor.range_start()
+        if wait_us < 0
+            hal.uart.write("no answer\n")
+        else
+            hal.timer.delay_us(wait_us)
+            match sensor.range_read()
+                Some(r) => report(r)
+                None    => hal.uart.write("no answer\n")
+        hal.timer.delay_ms(100)

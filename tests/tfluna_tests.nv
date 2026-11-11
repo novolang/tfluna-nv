@@ -1,0 +1,886 @@
+// tfluna_tests — the frames, the reader and the drivers of tfluna-nv over doubles.
+//
+// The serial doubles are a line (`Line`): the bytes the sensor sends are a queue
+// the test fills, the bytes the host sends are logged, and the sensor answers a
+// complete command frame the way the manuals show: it echoes the payload for the
+// configuration commands, answers the version as three bytes, and answers 0 as
+// the status of a save, a restore and a reset.  The clock moves a millisecond
+// whenever the host polls an empty line, and by the pause when it pauses, so
+// every wait ends and a test of a timeout takes no time.
+//
+// The state `st` of a line:
+//   0 queue head   1 queue tail   2 clock in us   3 command bytes so far
+//   4 1 when the sensor never answers a command   5 1 when it sends a data
+//   frame before each answer   6 the status a save, restore or reset answers
+//   7 1 when the sensor answers the wrong ID   8 pause total in ms
+//   20..22 the version bytes (revision, minor, major)
+//   30 bytes the host sent
+//
+// The documents are TF-Luna SJ-PM-TF-Luna A05 (Appendix I to III), TFmini-S
+// SJ-PM-TFmini-S A01 and the TFmini-S User Manual REV 01/04/2024.
+
+use std.test
+use embedded_hal.{ BoardUart, BoardI2c, BoardTimer, I2cBus, Timer }
+use dev_bus.{ DeviceWiring, DevBytes }
+use dev_range.{ RangeReading, RangeStatus, Rangefinder }
+use dev_id.{ DeviceId, Identifiable }
+use tfframe
+use tfframe.{ TfBytes, TfSample }
+use tfluna
+use tfluna.{ TfPort, TfUart, TfLunaI2c, LunaBlock }
+
+struct Line
+    q: HashMap<Int, Int>
+    cmd: HashMap<Int, Int>
+    sent: HashMap<Int, Int>
+    st: HashMap<Int, Int>
+
+fn at(m: HashMap<Int, Int>, k: Int) -> Int
+    m.get(k) ?? 0
+
+fn line() -> Line
+    let l = Line { q: HashMap.new(), cmd: HashMap.new(), sent: HashMap.new(), st: HashMap.new() }
+    l.st.insert(20, 3)
+    l.st.insert(21, 2)
+    l.st.insert(22, 1)
+    l
+
+// Puts a byte on the sensor's side of the line.
+fn queue(l: Line, b: Int)
+    let n = at(l.st, 1)
+    l.q.insert(n, b & 0xFF)
+    l.st.insert(1, n + 1)
+
+// Puts a whole frame of bytes, given in a list, on the line.
+@tier(app)
+fn queue_all(l: Line, bytes: [Int])
+    for b in bytes
+        queue(l, b)
+
+// A frame `head len id payload... checksum` with the right checksum.
+@tier(app)
+fn frame_of(id: Int, payload: [Int]) -> [Int]
+    var f: [Int] = []
+    list.push(f, 0x5A)
+    list.push(f, 4 + payload.len())
+    list.push(f, id)
+    for b in payload
+        list.push(f, b)
+    var s = 0
+    for b in f
+        s = s + b
+    list.push(f, s & 0xFF)
+    f
+
+// A data frame with the right checksum.
+@tier(app)
+fn data_frame(dist: Int, amp: Int, temp: Int) -> [Int]
+    var f: [Int] = [0x59,
+        0x59,
+        dist & 0xFF,
+        (dist >> 8) & 0xFF,
+        amp & 0xFF,
+        (amp >> 8) & 0xFF,
+        temp & 0xFF,
+        (temp >> 8) & 0xFF]
+    var s = 0
+    for b in f
+        s = s + b
+    list.push(f, s & 0xFF)
+    f
+
+// The sensor's answer to the command frame the host just completed.
+@tier(app)
+fn answer(l: Line)
+    let id = at(l.cmd, 2)
+    let len = at(l.cmd, 1)
+    if at(l.st, 4) == 1
+        return
+    if at(l.st, 5) == 1
+        queue_all(l, data_frame(500, 800, 2248))
+    var back = id
+    if at(l.st, 7) == 1
+        back = id + 1
+    var payload: [Int] = []
+    if id == 0x01
+        payload = [at(l.st, 20), at(l.st, 21), at(l.st, 22)]
+    elif id == 0x02 or id == 0x10 or id == 0x11
+        payload = [at(l.st, 6)]
+    else
+        for i in 3..len - 1
+            list.push(payload, at(l.cmd, i))
+    queue_all(l, frame_of(back, payload))
+
+struct FakePort
+    l: Line
+
+impl TfPort for FakePort
+    @tier(app)
+    fn put(self, b: Int) [hw]
+        let n = at(self.l.st, 3)
+        self.l.cmd.insert(n, b)
+        self.l.st.insert(3, n + 1)
+        let sent = at(self.l.st, 30)
+        self.l.sent.insert(sent, b)
+        self.l.st.insert(30, sent + 1)
+        if n >= 1 and n + 1 == at(self.l.cmd, 1)
+            self.l.st.insert(3, 0)
+            answer(self.l)
+
+    fn take(self) -> ?Int [hw]
+        let h = at(self.l.st, 0)
+        if h < at(self.l.st, 1)
+            self.l.st.insert(0, h + 1)
+            return Some(at(self.l.q, h))
+        self.l.st.insert(2, at(self.l.st, 2) + 1000)
+        None
+
+    fn now_us(self) -> Int [hw]
+        at(self.l.st, 2)
+
+    fn pause_ms(self, ms: Int) [hw]
+        self.l.st.insert(2, at(self.l.st, 2) + ms * 1000)
+        self.l.st.insert(8, at(self.l.st, 8) + ms)
+
+// What the host sent, as a list.
+@tier(app)
+fn sent_of(l: Line) -> [Int]
+    var out: [Int] = []
+    for i in 0..at(l.st, 30)
+        list.push(out, at(l.sent, i))
+    out
+
+fn clear_sent(l: Line)
+    l.st.insert(30, 0)
+
+// ── The frames ───────────────────────────────────────────────────────
+
+@tier(app)
+fn build(id: Int, value: Int, n: Int) -> [Int]
+    var out: TfBytes = Vec.new()
+    tfframe.cmd_build(var out, id, value, n)
+    var l: [Int] = []
+    for i in 0..out.len()
+        list.push(l, out[i] as Int)
+    l
+
+@test
+fn test_the_command_frames_match_the_manuals_examples() [io]
+    // TFmini-S A01 Table 12: the version request, the trigger, the output
+    // formats, the output switch, the I2C mode, restore and save.
+    test.assert_eq(build(0x01, 0, 0), [0x5A, 0x04, 0x01, 0x5F])
+    test.assert_eq(build(0x04, 0, 0), [0x5A, 0x04, 0x04, 0x62])
+    test.assert_eq(build(0x05, 0x01, 1), [0x5A, 0x05, 0x05, 0x01, 0x65])
+    test.assert_eq(build(0x05, 0x06, 1), [0x5A, 0x05, 0x05, 0x06, 0x6A])
+    test.assert_eq(build(0x07, 0, 1), [0x5A, 0x05, 0x07, 0x00, 0x66])
+    test.assert_eq(build(0x07, 1, 1), [0x5A, 0x05, 0x07, 0x01, 0x67])
+    test.assert_eq(build(0x0A, 0, 1), [0x5A, 0x05, 0x0A, 0x00, 0x69])
+    test.assert_eq(build(0x10, 0, 0), [0x5A, 0x04, 0x10, 0x6E])
+    test.assert_eq(build(0x11, 0, 0), [0x5A, 0x04, 0x11, 0x6F])
+
+@test
+fn test_the_payload_is_little_endian_and_the_checksum_is_the_low_byte() [io]
+    // A01 section 7.2: 1000 is 0x03E8 and goes out as E8 03; the frame is
+    // 5A 06 03 E8 03 and 5A+06+03+E8+03 = 0x14E, so the checksum is 4E.
+    test.assert_eq(build(0x03, 1000, 2), [0x5A, 0x06, 0x03, 0xE8, 0x03, 0x4E])
+    // The Luna's 10 Hz example 5A 06 03 0A 00: 5A+06+03+0A = 0x6D.
+    test.assert_eq(build(0x03, 10, 2), [0x5A, 0x06, 0x03, 0x0A, 0x00, 0x6D])
+    // 115200 is 0x0001C200: 00 C2 01 00; 5A+08+06+C2+01 = 0x12B, so 2B.
+    test.assert_eq(build(0x06, 115200, 4), [0x5A, 0x08, 0x06, 0x00, 0xC2, 0x01, 0x00, 0x2B])
+    // The checksum comparison the manual's example turns off: 5A 05 08 00 67.
+    test.assert_eq(build(0x08, 0, 1), [0x5A, 0x05, 0x08, 0x00, 0x67])
+
+@test
+fn test_a_buffer_is_emptied_before_a_frame_is_built_in_it() [io]
+    var out: TfBytes = Vec.new()
+    tfframe.cmd_build(var out, 0x01, 0, 0)
+    tfframe.cmd_build(var out, 0x11, 0, 0)
+    test.assert_eq(out.len(), 4)
+    test.assert_eq(tfframe.sum8(var out, 3), 0x6F)
+
+@test
+fn test_the_rates_each_chip_takes() [io]
+    // TF-Luna: 0 is trigger mode, then 500 / n for n from 2, so 250, 166, 125,
+    // 100, ... 1; 251 and the rates that are not a quotient are refused.
+    test.assert(tfframe.freq_ok(0, 0))
+    test.assert(tfframe.freq_ok(0, 250))
+    test.assert(tfframe.freq_ok(0, 166))
+    test.assert(tfframe.freq_ok(0, 100))
+    test.assert(tfframe.freq_ok(0, 1))
+    test.assert(not tfframe.freq_ok(0, 99))
+    test.assert(not tfframe.freq_ok(0, 251))
+    test.assert(not tfframe.freq_ok(0, 500))
+    test.assert(not tfframe.freq_ok(0, 501))
+    test.assert(not tfframe.freq_ok(0, -1))
+    // TFmini-S: 1000 / n, up to 1000.
+    test.assert(tfframe.freq_ok(1, 0))
+    test.assert(tfframe.freq_ok(1, 1000))
+    test.assert(tfframe.freq_ok(1, 500))
+    test.assert(tfframe.freq_ok(1, 100))
+    test.assert(tfframe.freq_ok(1, 83))
+    test.assert(not tfframe.freq_ok(1, 99))
+    test.assert(not tfframe.freq_ok(1, 1001))
+
+// ── The reader ───────────────────────────────────────────────────────
+
+@tier(app)
+fn feed_all(var r: tfframe.TfReader, bytes: [Int]) -> [Int]
+    var seen: [Int] = []
+    for b in bytes
+        list.push(seen, tfframe.reader_feed(var r, b))
+    seen
+
+@test
+fn test_a_data_frame_is_read_and_its_checksum_is_the_sum_of_the_first_eight() [io]
+    // 500 cm, strength 800, temperature (25 + 256) * 8 = 2248 = 0x08C8:
+    // 59+59+F4+01+20+03+C8+08 = 0x29A, so the checksum is 9A.
+    let f = [0x59, 0x59, 0xF4, 0x01, 0x20, 0x03, 0xC8, 0x08, 0x9A]
+    test.assert_eq(data_frame(500, 800, 2248), f)
+    var r = tfframe.reader_new()
+    let seen = feed_all(var r, f)
+    test.assert_eq(seen, [0, 0, 0, 0, 0, 0, 0, 0, 1])
+    test.assert_eq(r.done, 9)
+    let s = tfframe.sample_of(var r)
+    test.assert_eq(s.dist, 500)
+    test.assert_eq(s.strength, 800)
+    test.assert_eq(s.temp, 2248)
+    test.assert_eq(tfframe.temp_milli_c(s.temp), 25000)
+
+@test
+fn test_a_response_is_read_with_its_id_and_payload() [io]
+    // The TF-Luna's version example: bytes 112, 50, 9 are version 9.50.112.
+    var r = tfframe.reader_new()
+    let seen = feed_all(var r, frame_of(0x01, [112, 50, 9]))
+    test.assert_eq(seen, [0, 0, 0, 0, 0, 0, 2])
+    test.assert_eq(tfframe.resp_id(var r), 1)
+    test.assert_eq(tfframe.resp_value(var r), (9 << 16) | (50 << 8) | 112)
+
+@test
+fn test_a_long_response_answers_its_first_four_payload_bytes() [io]
+    var payload: [Int] = []
+    for i in 0..24
+        list.push(payload, 0x30 + i)
+    var r = tfframe.reader_new()
+    let seen = feed_all(var r, frame_of(0x14, payload))
+    test.assert_eq(seen[27], 2)
+    test.assert_eq(r.done, 28)
+    test.assert_eq(tfframe.resp_value(var r), 0x33323130)
+
+@test
+fn test_bytes_that_cannot_start_a_frame_are_dropped() [io]
+    var r = tfframe.reader_new()
+    let seen = feed_all(var r, [0x00, 0xFF, 0x12, 0x59, 0x00, 0x5A, 0x03, 0x5A, 0x21])
+    // 0x59 then 0x00: not a header pair.  0x5A then 3: a length below 4.
+    // 0x5A then 0x21: a length of 33, over the 32 bytes of a frame.
+    test.assert_eq(seen, [0, 0, 0, 0, 0, 0, 0, 0, 0])
+    test.assert_eq(r.buf.len(), 0)
+    let d = feed_all(var r, data_frame(100, 200, 300))
+    test.assert_eq(d[8], 1)
+
+@test
+fn test_a_bad_checksum_loses_one_byte_and_not_the_frame_behind_it() [io]
+    // A data frame whose checksum is wrong, with the next frame starting inside
+    // it: the first frame is dropped byte by byte until the 59 59 that begins
+    // the second, which then completes.
+    var bad = data_frame(100, 200, 300)
+    bad[8] = (bad[8] + 1) & 0xFF
+    let good = data_frame(120, 220, 320)
+    var r = tfframe.reader_new()
+    // The bad frame alone is never answered.
+    let seen = feed_all(var r, bad)
+    test.assert_eq(seen[8], 0)
+    // The good frame that follows completes.
+    let next = feed_all(var r, good)
+    test.assert_eq(next[8], 1)
+    test.assert_eq(tfframe.sample_of(var r).dist, 120)
+    // A frame that starts three bytes before the end of a corrupt one.
+    var r2 = tfframe.reader_new()
+    var joined: [Int] = [0x59, 0x59, 0x01, 0x02, 0x03, 0x04, 0x05]
+    for b in good
+        list.push(joined, b)
+    let both = feed_all(var r2, joined)
+    var found = 0
+    for v in both
+        if v == 1
+            found = found + 1
+    test.assert_eq(found, 1)
+    test.assert_eq(tfframe.sample_of(var r2).dist, 120)
+
+@test
+fn test_a_response_that_hides_inside_a_corrupt_one_is_found() [io]
+    // 5A 08 ... would be a long frame; its bytes hold a whole version request
+    // 5A 04 01 5F, which the reader finds after dropping the front.
+    var r = tfframe.reader_new()
+    let seen = feed_all(var r, [0x5A, 0x08, 0x5A, 0x04, 0x01, 0x5F, 0x00, 0x00])
+    var kinds = 0
+    for v in seen
+        if v == 2
+            kinds = kinds + 1
+    test.assert_eq(kinds, 1)
+    test.assert_eq(tfframe.resp_id(var r), 1)
+
+@test
+fn test_the_frame_stays_readable_until_the_next_byte() [io]
+    var r = tfframe.reader_new()
+    let _ = feed_all(var r, data_frame(500, 800, 2248))
+    test.assert_eq(tfframe.sample_of(var r).dist, 500)
+    test.assert_eq(tfframe.sample_of(var r).dist, 500)
+    test.assert_eq(tfframe.reader_feed(var r, 0x59), 0)
+    test.assert_eq(r.done, 0)
+    test.assert_eq(r.buf.len(), 1)
+
+// ── The status of a reading ──────────────────────────────────────────
+
+fn status_of(r: RangeReading) -> RangeStatus
+    r.status
+
+fn luna(dist: Int, amp: Int, mm: Bool) -> RangeReading
+    tfframe.reading_of(0, TfSample { dist: dist, strength: amp, temp: 0 }, mm)
+
+fn mini(dist: Int, amp: Int, mm: Bool) -> RangeReading
+    tfframe.reading_of(1, TfSample { dist: dist, strength: amp, temp: 0 }, mm)
+
+@test
+fn test_the_tf_luna_reading_carries_the_status_the_manual_gives_its_values() [io]
+    // A valid return: 500 cm, strength 800.
+    test.assert_eq(luna(500, 800, false).mm, 5000)
+    test.assert(status_of(luna(500, 800, false)) == RangeStatus.RangeValid)
+    // The same distance in the millimetre format.
+    test.assert_eq(luna(5000, 800, true).mm, 5000)
+    // Strength under 100 with the dummy distance 0: nothing seen.
+    test.assert(status_of(luna(0, 50, false)) == RangeStatus.RangeNoTarget)
+    test.assert_eq(luna(0, 50, false).mm, 0)
+    // Strength under 100 with a distance (the threshold was lowered): a warning.
+    test.assert(status_of(luna(300, 50, false)) == RangeStatus.RangeWeak)
+    test.assert_eq(luna(300, 50, false).mm, 3000)
+    // Strength of 100 is enough; 99 is not.
+    test.assert(status_of(luna(300, 100, false)) == RangeStatus.RangeValid)
+    test.assert(status_of(luna(300, 99, false)) == RangeStatus.RangeWeak)
+    // Ambient-light overexposure, from 32768, and saturation, 65535.
+    test.assert(status_of(luna(300, 32768, false)) == RangeStatus.RangeWeak)
+    test.assert(status_of(luna(300, 32767, false)) == RangeStatus.RangeValid)
+    test.assert(status_of(luna(300, 65535, false)) == RangeStatus.RangeWeak)
+    // The blind zone under 20 cm and the range over 8 m have no distance.
+    test.assert(status_of(luna(19, 800, false)) == RangeStatus.RangeOutOfRange)
+    test.assert_eq(luna(19, 800, false).mm, 0)
+    test.assert(status_of(luna(20, 800, false)) == RangeStatus.RangeValid)
+    test.assert(status_of(luna(800, 800, false)) == RangeStatus.RangeValid)
+    test.assert(status_of(luna(801, 800, false)) == RangeStatus.RangeOutOfRange)
+
+@test
+fn test_the_tfmini_s_reading_carries_the_status_of_its_abnormal_values() [io]
+    // A01 Table 8: 65535 with strength under 100, 65534 with the signal
+    // saturated, 65532 with the ambient light saturating.
+    test.assert(status_of(mini(65535, 50, false)) == RangeStatus.RangeNoTarget)
+    test.assert(status_of(mini(65534, 65535, false)) == RangeStatus.RangeOutOfRange)
+    test.assert(status_of(mini(65532, 300, false)) == RangeStatus.RangeFault)
+    test.assert_eq(mini(65532, 300, false).mm, 0)
+    // The range is 10 cm to 12 m.
+    test.assert(status_of(mini(9, 800, false)) == RangeStatus.RangeOutOfRange)
+    test.assert(status_of(mini(10, 800, false)) == RangeStatus.RangeValid)
+    test.assert(status_of(mini(1200, 800, false)) == RangeStatus.RangeValid)
+    test.assert(status_of(mini(1201, 800, false)) == RangeStatus.RangeOutOfRange)
+    // A distance with a strength under 100 is a warning; the ambient rule of
+    // the TF-Luna does not apply.
+    test.assert(status_of(mini(500, 50, false)) == RangeStatus.RangeWeak)
+    test.assert(status_of(mini(500, 40000, false)) == RangeStatus.RangeValid)
+    test.assert_eq(mini(5000, 800, true).mm, 5000)
+    // A distance of 0 with a weak strength is a number on this chip, not a sentinel.
+    test.assert(status_of(mini(0, 50, false)) == RangeStatus.RangeOutOfRange)
+
+@test
+fn test_the_longest_distance_and_the_temperature() [io]
+    test.assert_eq(tfframe.max_mm(0), 8000)
+    test.assert_eq(tfframe.max_mm(1), 12000)
+    test.assert_eq(tfframe.temp_milli_c(0), -256000)
+    test.assert_eq(tfframe.dist_mm(7, false), 70)
+    test.assert_eq(tfframe.dist_mm(7, true), 7)
+
+// ── The commands over a port ─────────────────────────────────────────
+
+@test
+fn test_the_version_command_answers_the_version_the_sensor_sends() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    test.assert_eq(tfluna.version_of(p) ?? -1, (1 << 16) | (2 << 8) | 3)
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x01, 0x5F])
+
+@test
+fn test_a_sensor_that_is_silent_ends_every_wait() [io, hw]
+    let l = line()
+    l.st.insert(4, 1)
+    let p = FakePort { l: l }
+    test.assert(tfluna.version_of(p) == None)
+    test.assert(not tfluna.rate_set(p, 0, 10))
+    test.assert(not tfluna.format_set(p, true))
+    test.assert(not tfluna.output_set(p, true))
+    test.assert(not tfluna.baud_set(p, 9600))
+    test.assert(not tfluna.save(p))
+    test.assert(not tfluna.restore(p))
+    test.assert(not tfluna.reset(p))
+    // A save waits the second the TFmini-S manual asks for, even unanswered.
+    test.assert(at(l.st, 8) >= 1000)
+
+@test
+fn test_the_output_rate_is_sent_and_checked_against_the_echo() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    test.assert(tfluna.rate_set(p, 0, 10))
+    test.assert_eq(sent_of(l), [0x5A, 0x06, 0x03, 0x0A, 0x00, 0x6D])
+    // Trigger mode is rate 0.
+    clear_sent(l)
+    test.assert(tfluna.rate_set(p, 0, 0))
+    test.assert_eq(sent_of(l), [0x5A, 0x06, 0x03, 0x00, 0x00, 0x63])
+    // A rate the chip does not take is not sent.
+    clear_sent(l)
+    test.assert(not tfluna.rate_set(p, 0, 99))
+    test.assert_eq(sent_of(l).len(), 0)
+    // The TFmini-S takes 1000 Hz.
+    test.assert(tfluna.rate_set(p, 1, 1000))
+    // An answer of another ID is not the answer.
+    l.st.insert(7, 1)
+    test.assert(not tfluna.rate_set(p, 0, 10))
+
+@test
+fn test_the_output_format_and_the_output_switch_are_sent() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    test.assert(tfluna.format_set(p, true))
+    test.assert_eq(sent_of(l), [0x5A, 0x05, 0x05, 0x06, 0x6A])
+    clear_sent(l)
+    test.assert(tfluna.format_set(p, false))
+    test.assert_eq(sent_of(l), [0x5A, 0x05, 0x05, 0x01, 0x65])
+    clear_sent(l)
+    test.assert(tfluna.output_set(p, true))
+    test.assert_eq(sent_of(l), [0x5A, 0x05, 0x07, 0x01, 0x67])
+    clear_sent(l)
+    test.assert(tfluna.output_set(p, false))
+    test.assert_eq(sent_of(l), [0x5A, 0x05, 0x07, 0x00, 0x66])
+
+@test
+fn test_the_baud_rate_the_trigger_and_the_i2c_switch_are_sent() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    test.assert(tfluna.baud_set(p, 115200))
+    test.assert_eq(sent_of(l), [0x5A, 0x08, 0x06, 0x00, 0xC2, 0x01, 0x00, 0x2B])
+    clear_sent(l)
+    tfluna.trigger_send(p)
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x04, 0x62])
+    clear_sent(l)
+    tfluna.i2c_mode_send(p)
+    test.assert_eq(sent_of(l), [0x5A, 0x05, 0x0A, 0x01, 0x6A])
+
+@test
+fn test_save_restore_and_reset_answer_a_status_and_save_waits_a_second() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    test.assert(tfluna.save(p))
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x11, 0x6F])
+    test.assert(at(l.st, 8) >= 1000)
+    clear_sent(l)
+    // A restore is followed by a save.
+    test.assert(tfluna.restore(p))
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x10, 0x6E, 0x5A, 0x04, 0x11, 0x6F])
+    clear_sent(l)
+    test.assert(tfluna.reset(p))
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x02, 0x60])
+    // A status that is not 0 is a failure, and a failed restore saves nothing.
+    l.st.insert(6, 1)
+    clear_sent(l)
+    test.assert(not tfluna.save(p))
+    test.assert(not tfluna.reset(p))
+    clear_sent(l)
+    test.assert(not tfluna.restore(p))
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x10, 0x6E])
+
+@test
+fn test_a_response_is_looked_for_among_data_frames_and_other_answers() [io, hw]
+    let l = line()
+    l.st.insert(5, 1)
+    let p = FakePort { l: l }
+    // The sensor sends a data frame before each answer; the version still comes.
+    test.assert_eq(tfluna.version_of(p) ?? -1, (1 << 16) | (2 << 8) | 3)
+    // Another command's answer on the line first.
+    queue_all(l, frame_of(0x03, [0x0A, 0x00]))
+    test.assert(tfluna.output_set(p, true))
+
+@test
+fn test_the_newest_frame_on_the_line_is_the_one_read() [io, hw]
+    let l = line()
+    queue_all(l, data_frame(100, 800, 2248))
+    queue_all(l, data_frame(200, 800, 2248))
+    queue_all(l, data_frame(300, 800, 2248))
+    let p = FakePort { l: l }
+    var r = tfframe.reader_new()
+    var s = TfSample { dist: 0, strength: 0, temp: 0 }
+    test.assert(tfluna.latest(p, var r, 1000000, var s))
+    test.assert_eq(s.dist, 300)
+    // Nothing more on the line: the wait ends.
+    var r2 = tfframe.reader_new()
+    test.assert(not tfluna.latest(p, var r2, 50000, var s))
+    test.assert_eq(s.dist, 300)
+
+@test
+fn test_a_frame_that_arrives_during_the_wait_is_read() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    // The queue is empty when the wait begins; a response frame is not a data
+    // frame, so it does not end the wait either.
+    queue_all(l, frame_of(0x03, [0x0A, 0x00]))
+    var r = tfframe.reader_new()
+    var s = TfSample { dist: 0, strength: 0, temp: 0 }
+    test.assert(not tfluna.latest(p, var r, 20000, var s))
+
+@test
+fn test_the_range_read_and_start_over_a_port() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    test.assert_eq(tfluna.start_of(p, false), 0)
+    test.assert_eq(sent_of(l).len(), 0)
+    test.assert_eq(tfluna.start_of(p, true), 0)
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x04, 0x62])
+    test.assert(tfluna.read_of(p, 0, false) == None)
+    queue_all(l, data_frame(500, 800, 2248))
+    let r = tfluna.read_of(p, 0, false) ?? RangeReading { mm: -1, status: RangeStatus.RangeFault }
+    test.assert_eq(r.mm, 5000)
+    test.assert(r.status == RangeStatus.RangeValid)
+
+@test
+fn test_the_uart_id_is_the_firmware_version() [io, hw]
+    let l = line()
+    let p = FakePort { l: l }
+    let id = tfluna.uart_id(p) ?? DeviceId { who: -1, rev: None }
+    test.assert_eq(id.who, (1 << 16) | (2 << 8) | 3)
+    test.assert(id.rev == None)
+    l.st.insert(4, 1)
+    test.assert(tfluna.uart_id(p) == None)
+
+// ── The type over the host's absent UART ─────────────────────────────
+
+fn distance_of<R: Rangefinder>(r: R) -> ?RangeReading [hw]
+    if r.range_start() < 0
+        return None
+    r.range_read()
+
+@test
+fn test_the_uart_type_over_absent_hardware() [io, hw]
+    let d = TfUart.luna(BoardUart { id: 0 }, BoardTimer { id: 0 })
+    test.assert_eq(d.chip, 0)
+    test.assert(not d.unit_mm)
+    test.assert(not d.triggered)
+    let m = TfUart.mini_s(BoardUart { id: 0 }, BoardTimer { id: 0 })
+    test.assert_eq(m.chip, 1)
+    let t = d.with_mm(true).with_trigger(true)
+    test.assert(t.unit_mm)
+    test.assert(t.triggered)
+    test.assert_eq(t.chip, 0)
+    test.assert_eq(d.range_max_mm(), 8000)
+    test.assert_eq(m.range_max_mm(), 12000)
+    test.assert(not d.begin())
+    test.assert(not d.rate(10))
+    test.assert(not d.format_mm(true))
+    test.assert(not d.output(true))
+    test.assert(not d.baud(9600))
+    test.assert(not d.reset())
+    test.assert(d.device_id() == None)
+    test.assert(not d.device_probe(1))
+    test.assert_eq(d.range_start(), 0)
+    var s = TfSample { dist: 0, strength: 0, temp: 0 }
+    test.assert(not d.sample(var s))
+    test.assert(d.range_read() == None)
+    test.assert(distance_of(d) == None)
+    test.assert(d.range_read_after(10, 20) == None)
+    test.assert(d.range_read_after(30, 20) == None)
+
+@test
+fn test_the_uart_type_saves_and_restores_over_absent_hardware() [io, hw]
+    let d = TfUart.mini_s(BoardUart { id: 0 }, BoardTimer { id: 0 })
+    test.assert(not d.save())
+    test.assert(not d.restore())
+
+// ── I2C ──────────────────────────────────────────────────────────────
+
+// The TF-Luna's register file: 8-bit addresses, the block at 0x00, the
+// signature "LUNA" at 0x3C, the version at 0x0A.  Log entries: a write is 1,
+// the register, the bytes, -1; a read is 2, the register, the count, -1.
+//
+//   st 0 transactions   1 the transaction that fails   2 the address the sensor
+//   answers at   3 the bus clock   4 log length   5 milliseconds waited
+struct Luna
+    regs: HashMap<Int, Int>
+    st: HashMap<Int, Int>
+    log: HashMap<Int, Int>
+
+fn luna_chip() -> Luna
+    let c = Luna { regs: HashMap.new(), st: HashMap.new(), log: HashMap.new() }
+    c.st.insert(2, 0x10)
+    // 500 cm, strength 800, 25.00 degrees, tick 0x1234, no error.
+    c.regs.insert(0x00, 0xF4)
+    c.regs.insert(0x01, 0x01)
+    c.regs.insert(0x02, 0x20)
+    c.regs.insert(0x03, 0x03)
+    c.regs.insert(0x04, 0xC4)
+    c.regs.insert(0x05, 0x09)
+    c.regs.insert(0x06, 0x34)
+    c.regs.insert(0x07, 0x12)
+    c.regs.insert(0x0A, 0x70)
+    c.regs.insert(0x0B, 0x32)
+    c.regs.insert(0x0C, 0x09)
+    c.regs.insert(0x3C, 0x4C)
+    c.regs.insert(0x3D, 0x55)
+    c.regs.insert(0x3E, 0x4E)
+    c.regs.insert(0x3F, 0x41)
+    c
+
+fn logp(c: Luna, v: Int)
+    let n = at(c.st, 4)
+    c.log.insert(n, v)
+    c.st.insert(4, n + 1)
+
+@tier(app)
+fn log_of(c: Luna) -> [Int]
+    var out: [Int] = []
+    for i in 0..at(c.st, 4)
+        list.push(out, at(c.log, i))
+    out
+
+fn log_clear(c: Luna)
+    c.st.insert(4, 0)
+
+fn fails(c: Luna) -> Bool
+    let n = at(c.st, 0) + 1
+    c.st.insert(0, n)
+    at(c.st, 1) == n
+
+struct FakeI2c
+    c: Luna
+
+impl I2cBus for FakeI2c
+    fn init(self, freq: Int) [hw]
+        self.c.st.insert(3, freq)
+
+    fn write(self, addr: Int, data: [u8]) -> Bool [hw]
+        logp(self.c, 1)
+        for b in data
+            logp(self.c, b as Int)
+        logp(self.c, -1)
+        if fails(self.c) or addr != at(self.c.st, 2)
+            return false
+        for i in 1..data.len()
+            self.c.regs.insert(data[0] as Int + i - 1, data[i] as Int)
+        true
+
+    fn read(self, addr: Int, n: Int) -> ?[u8] [hw]
+        None
+
+    @tier(app)
+    fn write_read(self, addr: Int, tx: [u8], n: Int) -> ?[u8] [hw]
+        logp(self.c, 2)
+        logp(self.c, tx[0] as Int)
+        logp(self.c, n)
+        logp(self.c, -1)
+        if fails(self.c) or addr != at(self.c.st, 2)
+            return None
+        var out: [u8] = []
+        for i in 0..n
+            list.push(out, at(self.c.regs, tx[0] as Int + i) as u8)
+        Some(out)
+
+struct FakeClock
+    c: Luna
+
+impl Timer for FakeClock
+    fn delay_ms(self, ms: Int) [hw]
+        self.c.st.insert(5, at(self.c.st, 5) + ms)
+
+    fn delay_us(self, us: Int) [hw]
+        self.c.st.insert(5, at(self.c.st, 5) + us / 1000)
+
+    fn ticks_ms(self) -> Int [hw]
+        at(self.c.st, 5)
+
+    fn ticks_us(self) -> Int [hw]
+        at(self.c.st, 5) * 1000
+
+fn wiring() -> DeviceWiring
+    dev_bus.wiring_i2c(0, 0x10)
+
+@test
+fn test_the_register_block_is_read_in_one_transaction() [io, hw]
+    let c = luna_chip()
+    let blk = tfluna.block_read(FakeI2c { c: c }, wiring()) ?? LunaBlock { dist_cm: -1, amp: 0, temp_milli_c: 0, tick: 0, err: 0 }
+    test.assert_eq(blk.dist_cm, 500)
+    test.assert_eq(blk.amp, 800)
+    // The register is hundredths of a degree: 0x09C4 is 2500.
+    test.assert_eq(blk.temp_milli_c, 25000)
+    test.assert_eq(blk.tick, 0x1234)
+    test.assert_eq(blk.err, 0)
+    test.assert_eq(log_of(c), [2, 0x00, 10, -1])
+    let r = tfluna.block_reading(blk)
+    test.assert_eq(r.mm, 5000)
+    test.assert(r.status == RangeStatus.RangeValid)
+
+@test
+fn test_a_negative_temperature_is_two_s_complement() [io]
+    test.assert_eq(tfluna.temp_of_reg(0xFB1E), -12500)
+    test.assert_eq(tfluna.temp_of_reg(0), 0)
+    test.assert_eq(tfluna.temp_of_reg(0x7FFF), 327670)
+
+@test
+fn test_a_block_that_does_not_answer_is_none() [io, hw]
+    let c = luna_chip()
+    c.st.insert(1, 1)
+    test.assert(tfluna.block_read(FakeI2c { c: c }, wiring()) == None)
+    c.st.insert(1, at(c.st, 0) + 1)
+    test.assert(tfluna.i2c_range_read(FakeI2c { c: c }, wiring()) == None)
+
+@test
+fn test_the_range_read_and_start_over_i2c() [io, hw]
+    let c = luna_chip()
+    let r = tfluna.i2c_range_read(FakeI2c { c: c }, wiring()) ?? RangeReading { mm: -1, status: RangeStatus.RangeFault }
+    test.assert_eq(r.mm, 5000)
+    log_clear(c)
+    test.assert_eq(tfluna.i2c_range_start(FakeI2c { c: c }, wiring()), 12000)
+    test.assert_eq(log_of(c), [1, 0x24, 1, -1])
+    // Starting does not wait the 100 ms the setters wait.
+    test.assert_eq(at(c.st, 5), 0)
+    c.st.insert(1, at(c.st, 0) + 1)
+    test.assert_eq(tfluna.i2c_range_start(FakeI2c { c: c }, wiring()), -1)
+
+@test
+fn test_the_id_is_the_signature_and_the_version() [io, hw]
+    let c = luna_chip()
+    let id = tfluna.id_read(FakeI2c { c: c }, wiring()) ?? DeviceId { who: -1, rev: None }
+    test.assert_eq(id.who, tfluna.SIGNATURE)
+    test.assert_eq(id.rev ?? -1, (9 << 16) | (0x32 << 8) | 0x70)
+    // The version unreadable: the signature alone.
+    let c2 = luna_chip()
+    c2.st.insert(1, 2)
+    let id2 = tfluna.id_read(FakeI2c { c: c2 }, wiring()) ?? DeviceId { who: -1, rev: None }
+    test.assert_eq(id2.who, tfluna.SIGNATURE)
+    test.assert(id2.rev == None)
+    // The signature unreadable: no ID.
+    let c3 = luna_chip()
+    c3.st.insert(1, 1)
+    test.assert(tfluna.id_read(FakeI2c { c: c3 }, wiring()) == None)
+
+@test
+fn test_begin_checks_the_signature_and_opens_the_bus_at_400_khz() [io, hw]
+    let c = luna_chip()
+    test.assert(tfluna.i2c_begin(FakeI2c { c: c }, wiring()))
+    test.assert_eq(at(c.st, 3), 400000)
+    // Another part at 0x10.
+    c.regs.insert(0x3C, 0x00)
+    test.assert(not tfluna.i2c_begin(FakeI2c { c: c }, wiring()))
+    // No part.
+    let c2 = luna_chip()
+    c2.st.insert(1, 1)
+    test.assert(not tfluna.i2c_begin(FakeI2c { c: c2 }, wiring()))
+    // A wiring with no address is not set up.
+    test.assert(not tfluna.i2c_begin(FakeI2c { c: c }, dev_bus.wiring_spi(0, 5)))
+
+@test
+fn test_a_register_write_waits_the_100_ms_the_manual_asks_for() [io, hw]
+    let c = luna_chip()
+    let bus = FakeI2c { c: c }
+    let clock = FakeClock { c: c }
+    test.assert(tfluna.reg_set(bus, clock, wiring(), 0x23, 1))
+    test.assert_eq(log_of(c), [1, 0x23, 1, -1])
+    test.assert_eq(at(c.st, 5), 100)
+    test.assert_eq(at(c.regs, 0x23), 1)
+    c.st.insert(1, at(c.st, 0) + 1)
+    test.assert(not tfluna.reg_set(bus, clock, wiring(), 0x23, 0))
+    test.assert_eq(at(c.st, 5), 200)
+
+@test
+fn test_the_rate_is_two_bytes_and_a_rate_the_sensor_does_not_take_is_refused() [io, hw]
+    let c = luna_chip()
+    let bus = FakeI2c { c: c }
+    let clock = FakeClock { c: c }
+    test.assert(tfluna.fps_set(bus, clock, wiring(), 100))
+    test.assert_eq(log_of(c), [1, 0x26, 100, 0, -1])
+    test.assert_eq(at(c.st, 5), 100)
+    log_clear(c)
+    test.assert(tfluna.fps_set(bus, clock, wiring(), 250))
+    test.assert_eq(log_of(c), [1, 0x26, 250, 0, -1])
+    log_clear(c)
+    test.assert(not tfluna.fps_set(bus, clock, wiring(), 0))
+    test.assert(not tfluna.fps_set(bus, clock, wiring(), 99))
+    test.assert(not tfluna.fps_set(bus, clock, wiring(), 300))
+    test.assert_eq(log_of(c).len(), 0)
+
+@test
+fn test_the_address_is_written_saved_and_the_sensor_rebooted() [io, hw]
+    let c = luna_chip()
+    let bus = FakeI2c { c: c }
+    let clock = FakeClock { c: c }
+    test.assert(tfluna.addr_set(bus, clock, wiring(), 0x20))
+    test.assert_eq(log_of(c), [1, 0x22, 0x20, -1, 1, 0x20, 1, -1, 1, 0x21, 2, -1])
+    // Out of the range 0x08 to 0x77: nothing is written.
+    log_clear(c)
+    test.assert(not tfluna.addr_set(bus, clock, wiring(), 0x07))
+    test.assert(not tfluna.addr_set(bus, clock, wiring(), 0x78))
+    test.assert_eq(log_of(c).len(), 0)
+    // A write that is not acknowledged stops the sequence.
+    c.st.insert(1, at(c.st, 0) + 1)
+    test.assert(not tfluna.addr_set(bus, clock, wiring(), 0x20))
+    test.assert_eq(log_of(c).len(), 4)
+    c.st.insert(1, at(c.st, 0) + 2)
+    log_clear(c)
+    test.assert(not tfluna.addr_set(bus, clock, wiring(), 0x20))
+    test.assert_eq(log_of(c).len(), 8)
+
+@test
+fn test_the_ultra_low_power_mode_is_written_as_the_manual_gives_it() [io, hw]
+    let c = luna_chip()
+    let bus = FakeI2c { c: c }
+    let clock = FakeClock { c: c }
+    test.assert(tfluna.ultra_low_power_set(bus, clock, wiring(), true))
+    test.assert_eq(log_of(c), [1, 0x1F, 1, 1, 2, -1])
+    log_clear(c)
+    test.assert(tfluna.ultra_low_power_set(bus, clock, wiring(), false))
+    test.assert_eq(log_of(c), [1, 0x1F, 0, 1, 2, -1])
+
+@test
+fn test_the_i2c_type_over_absent_hardware() [io, hw]
+    let d = TfLunaI2c.attach(BoardI2c { id: 0 }, BoardTimer { id: 0 }, wiring())
+    test.assert(not d.begin())
+    test.assert(d.sample() == None)
+    test.assert(not d.trigger_mode(true))
+    test.assert(not d.trigger_mode(false))
+    test.assert(not d.trigger_once())
+    test.assert(not d.enable(true))
+    test.assert(not d.enable(false))
+    test.assert(not d.fps(100))
+    test.assert(not d.low_power(true))
+    test.assert(not d.low_power(false))
+    test.assert(not d.ultra_low_power(true))
+    test.assert(not d.save())
+    test.assert(not d.reboot())
+    test.assert(not d.restore())
+    test.assert(not d.set_address(0x20))
+    test.assert_eq(d.range_start(), -1)
+    test.assert(d.range_read() == None)
+    test.assert_eq(d.range_max_mm(), 8000)
+    test.assert(d.device_id() == None)
+    test.assert(not d.device_probe(tfluna.SIGNATURE))
+    test.assert(distance_of(d) == None)
+    test.assert(d.range_read_after(30, 20) == None)
+
+@test
+fn test_send_puts_every_byte_of_a_frame_on_the_line() [io, hw]
+    let l = line()
+    var out: TfBytes = Vec.new()
+    tfframe.cmd_build(var out, 0x01, 0, 0)
+    tfluna.send(FakePort { l: l }, var out)
+    test.assert_eq(sent_of(l), [0x5A, 0x04, 0x01, 0x5F])
+
+@test
+fn test_the_bus_is_opened_at_400_khz_and_a_register_is_put_without_waiting() [io, hw]
+    let c = luna_chip()
+    test.assert(tfluna.i2c_setup(FakeI2c { c: c }, wiring()))
+    test.assert_eq(at(c.st, 3), 400000)
+    test.assert(not tfluna.i2c_setup(FakeI2c { c: c }, dev_bus.wiring_spi(0, 5)))
+    test.assert(tfluna.reg_put(FakeI2c { c: c }, wiring(), 0x25, 1))
+    test.assert_eq(at(c.regs, 0x25), 1)
+    test.assert_eq(at(c.st, 5), 0)
