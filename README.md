@@ -20,6 +20,14 @@ nRF52840 DK and the nRF54LM20 DK and has not been flashed.
 novo pkg add tfluna-nv
 ```
 
+The device program is `examples/range_reader.nv`.  Make it the `main` of a
+package that depends on this one and build it for a board:
+
+```sh
+novo build --target=nrf52840-dk src/main.nv
+novo build --target=nrf54lm20-dk src/main.nv
+```
+
 ## The device program
 
 `examples/range_reader.nv` reads a TF-Luna over I2C in trigger mode and prints
@@ -201,7 +209,8 @@ a frame of the same form (A05 Appendix II; A01 section 7.3).
 
 ## Tests
 
-`tests/tfluna_tests.nv` checks the command frames against the examples in the two
+`novo test --isolate tests/tfluna_tests.nv` runs the suite on the host.
+It checks the command frames against the examples in the two
 manuals (the version request `5A 04 01 5F`, the trigger `5A 04 04 62`, the format
 frames `5A 05 05 01 65` and `5A 05 05 06 6A`, the 1000 Hz frame `5A 06 03 E8 03 4E`),
 a data frame and its checksum, the reader's recovery after a bad checksum, the status of
