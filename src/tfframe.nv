@@ -296,8 +296,8 @@ pub fn dist_mm(dist: Int, unit_mm: Bool) -> Int
 // is a distance with a warning, `RangeWeak`; anything else is valid.
 //
 // TFmini-S: the distance 65535 is no target, 65534 (the signal saturated)
-// is out of range, 65532 (ambient light saturated the receiver) is a
-// fault; a distance outside 10 cm to 12 m is out of range; a strength under
+// is `RangeSaturated`, 65532 (ambient light saturated the receiver) is
+// `RangeBlinded`; a distance outside 10 cm to 12 m is out of range; a strength under
 // 100 with a distance is `RangeWeak`; anything else is valid.
 pub fn reading_of(chip: Int, s: TfSample, unit_mm: Bool) -> RangeReading
     var lo = LUNA_MIN_MM
@@ -308,9 +308,9 @@ pub fn reading_of(chip: Int, s: TfSample, unit_mm: Bool) -> RangeReading
         if s.dist == MINI_WEAK
             return RangeReading { mm: 0, status: RangeStatus.RangeNoTarget }
         if s.dist == MINI_SIGNAL_SATURATED
-            return RangeReading { mm: 0, status: RangeStatus.RangeOutOfRange }
+            return RangeReading { mm: 0, status: RangeStatus.RangeSaturated }
         if s.dist == MINI_AMBIENT_SATURATED
-            return RangeReading { mm: 0, status: RangeStatus.RangeFault }
+            return RangeReading { mm: 0, status: RangeStatus.RangeBlinded }
     elif s.strength < AMP_MIN and s.dist == 0
         return RangeReading { mm: 0, status: RangeStatus.RangeNoTarget }
     let mm = dist_mm(s.dist, unit_mm)

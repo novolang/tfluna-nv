@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+The package takes devices-nv and embedded-hal-nv by path until 0.4.0 is published.
+
+- The TFmini-S's ambient saturation (distance 65532) is now `RangeBlinded` and its signal
+  saturation (65534) `RangeSaturated`; they were `RangeFault` and `RangeOutOfRange`.
+  *Migration:* a `match` on `RangeStatus` with no wildcard adds the two arms, as devices-nv
+  0.4.0 requires; a program that tested for `RangeFault` to catch the ambient case tests
+  for `RangeBlinded`.
+- `TfUart.device_id` answers `None`: the parts have no identification register on the UART,
+  and the packed firmware version no longer stands in `who`.  `device_firmware` answers the
+  version as a `FwVersion`; `uart_id` is replaced by `uart_firmware`, and `fw_of` unpacks
+  `major << 16 | minor << 8 | revision`.  `device_probe` on the UART form is therefore
+  `false`.
+- `TfLunaI2c.device_firmware` answers the version registers as a `FwVersion`
+  (`firmware_read`); `device_id` is unchanged.
+
 ## 0.1.0
 
 The first release: a driver for Benewake's TF-Luna and TFmini-S lidar rangefinders.

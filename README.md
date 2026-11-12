@@ -74,6 +74,8 @@ fn report(r: RangeReading) [hw]
         RangeOutOfRange => hal.uart.write("out of range\n")
         RangeNoTarget   => hal.uart.write("no target\n")
         RangeFault      => hal.uart.write("sensor fault\n")
+        RangeBlinded    => hal.uart.write("blinded by ambient light\n")
+        RangeSaturated  => hal.uart.write("signal saturated\n")
 
 @tier(embedded)
 fn main() [hw]
@@ -107,8 +109,8 @@ probe-rs run --chip nRF52840_xxAA main.elf
 
 | Image | Flash | Of which program |
 |---|---|---|
-| `nrf52840-dk` | 14,184 B | 3,566 B |
-| `nrf54lm20-dk` | 15,648 B | 4,000 B |
+| `nrf52840-dk` | 14,316 B | 3,608 B |
+| `nrf54lm20-dk` | 15,780 B | 4,042 B |
 
 The numbers are from the build's memory report. Flash also holds the runtime and
 the compiler's support library. The arena, the runtime's heap, is reserved
@@ -147,8 +149,8 @@ a frame of the same form (A05 Appendix II; A01 section 7.3).
 |---|---|---|
 | TF-Luna: strength under 100 and distance 0 | `RangeNoTarget` | 0 |
 | TFmini-S: distance 65535 | `RangeNoTarget` | 0 |
-| TFmini-S: distance 65534, the signal saturated | `RangeOutOfRange` | 0 |
-| TFmini-S: distance 65532, the ambient light saturated the receiver | `RangeFault` | 0 |
+| TFmini-S: distance 65534, the signal saturated | `RangeSaturated` | 0 |
+| TFmini-S: distance 65532, the ambient light saturated the receiver | `RangeBlinded` | 0 |
 | Distance under 20 cm or over 8 m (TF-Luna); under 10 cm or over 12 m (TFmini-S) | `RangeOutOfRange` | 0 |
 | Strength under 100 with a distance; TF-Luna strength from 32768 | `RangeWeak` | the distance |
 | Otherwise | `RangeValid` | the distance |
@@ -178,9 +180,11 @@ a frame of the same form (A05 Appendix II; A01 section 7.3).
 9. `TfUart` holds whether the sensor is in the millimetre format and in trigger mode.
    After `format_mm` or `rate(0)` the program builds the value again with
    `with_mm` or `with_trigger`.
-10. `Identifiable` answers the firmware version in `who` on the UART form, as
-    `major << 16 | minor << 8 | revision`. The I2C form answers the signature "LUNA"
-    (`SIGNATURE`) in `who` and the version in `rev`.
+10. Neither part has an identification register on the UART, so `TfUart.device_id` answers
+    `None` and `device_probe` is `false`; `device_firmware` answers the version as a
+    `FwVersion` (`major`, `minor`, `patch`). The I2C form answers the signature "LUNA"
+    (`SIGNATURE`) in `who` and the version in `rev`, and `device_firmware` answers the same
+    version.
 
 ## What is not included
 
@@ -194,9 +198,13 @@ a frame of the same form (A05 Appendix II; A01 section 7.3).
   version string.
 - The ultra-low power mode over the UART. Over I2C it is written (`ultra_low_power`)
   and not tested on a part.
-- A second serial port. `BoardUart` is the board's console: on the Nordic DKs it is the
-  log transport, RTT, or UARTE0 with `--hci-uart=physical`, which is also the stream
-  a program prints on. The device program therefore uses the I2C form.
+
+## Where the traits fall short
+
+- `BoardUart` is the board's console and there is no second serial handle: on the Nordic
+  DKs it is the log transport, RTT, or UARTE0 with `--hci-uart=physical`, which is also the
+  stream a program prints on, so a UART peripheral cannot be read while the program prints.
+  The device program therefore uses the I2C form.
 
 ## Related packages
 

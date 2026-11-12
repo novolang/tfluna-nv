@@ -23,7 +23,7 @@ use std.test
 use embedded_hal.{ BoardUart, BoardI2c, BoardTimer, I2cBus, Timer }
 use dev_bus.{ DeviceWiring, DevBytes }
 use dev_range.{ RangeReading, RangeStatus, Rangefinder }
-use dev_id.{ DeviceId, Identifiable }
+use dev_id.{ DeviceId, FwVersion, Identifiable }
 use tfframe
 use tfframe.{ TfBytes, TfSample }
 use tfluna
@@ -372,8 +372,9 @@ fn test_the_tfmini_s_reading_carries_the_status_of_its_abnormal_values() [io]
     // A01 Table 8: 65535 with strength under 100, 65534 with the signal
     // saturated, 65532 with the ambient light saturating.
     test.assert(status_of(mini(65535, 50, false)) == RangeStatus.RangeNoTarget)
-    test.assert(status_of(mini(65534, 65535, false)) == RangeStatus.RangeOutOfRange)
-    test.assert(status_of(mini(65532, 300, false)) == RangeStatus.RangeFault)
+    test.assert(status_of(mini(65534, 65535, false)) == RangeStatus.RangeSaturated)
+    test.assert_eq(mini(65534, 65535, false).mm, 0)
+    test.assert(status_of(mini(65532, 300, false)) == RangeStatus.RangeBlinded)
     test.assert_eq(mini(65532, 300, false).mm, 0)
     // The range is 10 cm to 12 m.
     test.assert(status_of(mini(9, 800, false)) == RangeStatus.RangeOutOfRange)
@@ -545,15 +546,22 @@ fn test_the_range_read_and_start_over_a_port() [io, hw]
     test.assert_eq(r.mm, 5000)
     test.assert(r.status == RangeStatus.RangeValid)
 
+fn fw_is(o: ?FwVersion, major: Int, minor: Int, patch: Int) -> Bool
+    match o
+        Some(v) => v.major == major and v.minor == minor and v.patch == patch
+        None    => false
+
 @test
-fn test_the_uart_id_is_the_firmware_version() [io, hw]
+fn test_the_uart_firmware_is_the_version_the_part_reports() [io, hw]
     let l = line()
     let p = FakePort { l: l }
-    let id = tfluna.uart_id(p) ?? DeviceId { who: -1, rev: None }
-    test.assert_eq(id.who, (1 << 16) | (2 << 8) | 3)
-    test.assert(id.rev == None)
+    test.assert(fw_is(tfluna.uart_firmware(p), 1, 2, 3))
+    let v = tfluna.fw_of((9 << 16) | (0x32 << 8) | 0x70)
+    test.assert_eq(v.major, 9)
+    test.assert_eq(v.minor, 0x32)
+    test.assert_eq(v.patch, 0x70)
     l.st.insert(4, 1)
-    test.assert(tfluna.uart_id(p) == None)
+    test.assert(tfluna.uart_firmware(p) == None)
 
 // ── The type over the host's absent UART ─────────────────────────────
 
@@ -583,6 +591,7 @@ fn test_the_uart_type_over_absent_hardware() [io, hw]
     test.assert(not d.baud(9600))
     test.assert(not d.reset())
     test.assert(d.device_id() == None)
+    test.assert(d.device_firmware() == None)
     test.assert(not d.device_probe(1))
     test.assert_eq(d.range_start(), 0)
     var s = TfSample { dist: 0, strength: 0, temp: 0 }
@@ -748,6 +757,14 @@ fn test_the_range_read_and_start_over_i2c() [io, hw]
     test.assert_eq(tfluna.i2c_range_start(FakeI2c { c: c }, wiring()), -1)
 
 @test
+fn test_the_i2c_firmware_is_read_from_the_three_version_registers() [io, hw]
+    let c = luna_chip()
+    test.assert(fw_is(tfluna.firmware_read(FakeI2c { c: c }, wiring()), 9, 0x32, 0x70))
+    let c2 = luna_chip()
+    c2.st.insert(1, 1)
+    test.assert(tfluna.firmware_read(FakeI2c { c: c2 }, wiring()) == None)
+
+@test
 fn test_the_id_is_the_signature_and_the_version() [io, hw]
     let c = luna_chip()
     let id = tfluna.id_read(FakeI2c { c: c }, wiring()) ?? DeviceId { who: -1, rev: None }
@@ -863,6 +880,7 @@ fn test_the_i2c_type_over_absent_hardware() [io, hw]
     test.assert(d.range_read() == None)
     test.assert_eq(d.range_max_mm(), 8000)
     test.assert(d.device_id() == None)
+    test.assert(d.device_firmware() == None)
     test.assert(not d.device_probe(tfluna.SIGNATURE))
     test.assert(distance_of(d) == None)
     test.assert(d.range_read_after(30, 20) == None)

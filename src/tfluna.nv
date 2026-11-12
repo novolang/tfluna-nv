@@ -47,7 +47,7 @@
 use embedded_hal.{ BoardUart, BoardI2c, BoardTimer, I2cBus, Timer, UartRx, UartTx }
 use dev_bus.{ DeviceWiring, DevBytes }
 use dev_range.{ RangeReading, Rangefinder }
-use dev_id.{ DeviceId, Identifiable }
+use dev_id.{ DeviceId, FwVersion, Identifiable }
 use tfframe
 use tfframe.{ TfBytes, TfReader, TfSample }
 
@@ -243,15 +243,24 @@ pub fn read_of<P: TfPort>(p: P, chip: Int, unit_mm: Bool) -> ?RangeReading [hw]
         return None
     Some(tfframe.reading_of(chip, s, unit_mm))
 
-// The firmware version as an ID: neither part has an identification register
-// on the UART, so `who` is the version, `major << 16 | minor << 8 | revision`.
-pub fn uart_id<P: TfPort>(p: P) -> ?DeviceId [hw]
+// The firmware version a packed `major << 16 | minor << 8 | revision` means.
+pub fn fw_of(packed: Int) -> FwVersion
+    FwVersion { major: (packed >> 16) & 0xFF, minor: (packed >> 8) & 0xFF, patch: packed & 0xFF }
+
+// The firmware version of the part on the UART, or `None` when it did not answer.
+// Neither part has an identification register on the UART, so this is all the
+// UART form says about what the part is.
+pub fn uart_firmware<P: TfPort>(p: P) -> ?FwVersion [hw]
     match version_of(p)
-        Some(v) => Some(DeviceId { who: v, rev: None })
+        Some(v) => Some(fw_of(v))
         None    => None
 
 // ── The sensor on a board's UART ─────────────────────────────────────
 
+// Stays on the board's console UART: planning/PERIPHERAL-DRIVER-CANDIDATES.md
+// § 3.5, row "BoardUart" (it is the console on the Nordic DKs and there is no
+// second serial handle, so the device program uses the I2C form).
+//
 // A TF-Luna or TFmini-S on the board's UART and timer.  `chip` is
 // `tfframe.CHIP_LUNA` or `CHIP_MINI_S`.  `unit_mm` says the sensor is in the
 // millimetre format; `triggered` says it is in trigger mode (rate 0), so a
@@ -359,9 +368,13 @@ impl Rangefinder[hw] for TfUart
         tfframe.max_mm(self.chip)
 
 impl Identifiable[hw] for TfUart
-    // The firmware version in `who`.
+    // The part has no identification register on the UART, so there is no id to
+    // answer (`device_probe` is `false`); the version is `device_firmware`.
     fn device_id(self) -> ?DeviceId [hw]
-        uart_id(self)
+        None
+
+    fn device_firmware(self) -> ?FwVersion [hw]
+        uart_firmware(self)
 
 // ── The TF-Luna on I2C ───────────────────────────────────────────────
 
@@ -436,6 +449,14 @@ pub fn id_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?DeviceId [hw]
         return Some(DeviceId { who: who, rev: None })
     let ver = (v[2] as Int << 16) | (v[1] as Int << 8) | v[0] as Int
     Some(DeviceId { who: who, rev: Some(ver) })
+
+// The firmware version, read from the three version registers: `None` when the
+// sensor did not answer.
+pub fn firmware_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?FwVersion [hw]
+    var v: DevBytes = Vec.new()
+    if not dev_bus.wiring_read_into(bus, w, REG_VERSION, 3, var v)
+        return None
+    Some(fw_of((v[2] as Int << 16) | (v[1] as Int << 8) | v[0] as Int))
 
 // Sets the output rate, 1 to 250 Hz and 500 / n: whether the sensor
 // acknowledged.  A rate the sensor does not take is refused without a write.
@@ -579,3 +600,6 @@ impl Identifiable[hw] for TfLunaI2c
     // The signature "LUNA" and the firmware version.
     fn device_id(self) -> ?DeviceId [hw]
         id_read(self.bus, self.w)
+
+    fn device_firmware(self) -> ?FwVersion [hw]
+        firmware_read(self.bus, self.w)
