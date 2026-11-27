@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 — 2026-11-27
+
+The README example and `examples/range_reader.nv` call `sensor.trigger_mode` without a binding.  No signature of the package changed.
+
 ## 0.2.0 — 2026-11-12
 
 The release depends on devices-nv 0.4.0 and embedded-hal-nv 0.4.0.

@@ -81,7 +81,7 @@ fn main() [hw]
     let sensor = TfLunaI2c.attach(BoardI2c { id: 0 }, BoardTimer { id: 0 }, dev_bus.wiring_i2c(0, 0x10))
     if not sensor.begin()
         hal.uart.write("no answer from the sensor at 0x10\n")
-    let _ = sensor.trigger_mode(true)
+    sensor.trigger_mode(true)
     while true
         let wait_us = sensor.range_start()
         if wait_us < 0

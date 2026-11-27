@@ -1,6 +1,6 @@
 [package]
 name        = "tfluna-nv"
-version     = "0.2.0"
+version     = "0.2.1"
 description = "A driver for Benewake's TF-Luna and TFmini-S lidar rangefinders: the 9-byte data frame and the command frames over a UART at 115200 8N1 with a frame reader that takes the caller's bytes, the output frequency, output format, trigger mode, single trigger, baud rate, save, restore and version commands, the TF-Luna's I2C register map at 0x10, and the distance in millimetres with a status, as devices-nv's Rangefinder and Identifiable."
 license     = "Apache-2.0"
 stability   = "experimental"
