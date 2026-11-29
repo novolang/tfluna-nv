@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2 — 2026-11-29
+
+The package asks for devices-nv ^0.4.1, the release the migrated drivers ask for, and for novo 0.26.3 or later, for the sign extension that the standard library holds.
+
+### Changed
+
+- `temp_of_reg` is `bits.sign_extend(raw, 16) * 10`.  No signature and no answer changed.
+- `le16` keeps its body: `bytes.read_u16_le` over a `DevBytes` makes the image of `examples/range_reader.nv` 124 bytes larger on nrf52840-dk and on nrf54lm20-dk and 12 larger on nrf52-qemu.  The package has no register port, so `RegPort` does not apply, and `i2c_setup` keeps its body because it takes no pin port.
+- Image size of `examples/range_reader.nv`, flash total, before and after: 14,716 bytes on nrf52840-dk, 16,196 on nrf54lm20-dk and 9,108 on nrf52-qemu, equal in each.
+
 ## 0.2.1 — 2026-11-27
 
 The README example and `examples/range_reader.nv` call `sensor.trigger_mode` without a binding.  No signature of the package changed.

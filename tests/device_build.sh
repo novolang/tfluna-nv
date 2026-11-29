@@ -24,12 +24,12 @@ cp "$PKG/examples/range_reader.nv" "$WORK/src/main.nv"
 cat > "$WORK/novo.toml" <<EOF
 [package]
 name    = "tfluna-nv-device"
-version = "0.2.0"
+version = "0.2.2"
 main    = "src/main.nv"
 
 [dependencies]
 tfluna-nv       = { path = "$PKG" }
-devices-nv      = "^0.4.0"
+devices-nv      = "^0.4.1"
 embedded-hal-nv = "^0.4.0"
 EOF
 

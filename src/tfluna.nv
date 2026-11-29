@@ -44,6 +44,7 @@
 // number, the full version string, the ultra-low power mode over the UART, and
 // the TFmini-S's command-frame I2C protocol.
 
+use std.bits
 use embedded_hal.{ BoardUart, BoardI2c, BoardTimer, I2cBus, Timer, UartRx, UartTx }
 use dev_bus.{ DeviceWiring, DevBytes }
 use dev_range.{ RangeReading, Rangefinder }
@@ -402,10 +403,7 @@ fn le16(var b: DevBytes, i: Int) -> Int
 // The temperature register as a signed count of hundredths of a degree, in
 // thousandths: the register is two's complement.
 pub fn temp_of_reg(raw: Int) -> Int
-    var v = raw
-    if v >= 0x8000
-        v = v - 0x10000
-    v * 10
+    bits.sign_extend(raw, 16) * 10
 
 // Reads the block in one transaction: `None` when the sensor did not answer.
 pub fn block_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?LunaBlock [hw]
