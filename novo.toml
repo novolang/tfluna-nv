@@ -1,6 +1,6 @@
 [package]
 name        = "tfluna-nv"
-version     = "0.2.2"
+version     = "0.2.3"
 description = "A driver for Benewake's TF-Luna and TFmini-S lidar rangefinders: the 9-byte data frame and the command frames over a UART at 115200 8N1 with a frame reader that takes the caller's bytes, the output frequency, output format, trigger mode, single trigger, baud rate, save, restore and version commands, the TF-Luna's I2C register map at 0x10, and the distance in millimetres with a status, as devices-nv's Rangefinder and Identifiable."
 license     = "Apache-2.0"
 stability   = "experimental"
@@ -9,7 +9,7 @@ layer       = "host"
 tags        = ["tf-luna", "tfluna", "tfmini-s", "tfmini", "benewake", "lidar", "rangefinder", "distance", "uart", "i2c", "sensor", "nrf52840-dk", "nrf54lm20-dk"]
 repository  = "https://github.com/novolang/tfluna-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.7"
 
 # The package is checked at the embedded tier, the strictest one, so
 # every function in it is also valid at rt and system.

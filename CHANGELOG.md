@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3 — 2026-11-30
+
+### Changed
+
+- `tfluna.block_read` reads its five words with `bytes.read_u16_le`, and `tfframe.sample_of` reads the three words of a data frame with it, in place of the private `le16` and `word`, which are removed. No signature and no answer changed. The package needs novo 0.26.7 or later, whose reader over a `DevBytes` links no larger than the shifts: the image of `examples/range_reader.nv`, flash total, is 14,716 bytes on nrf52840-dk, 16,196 on nrf54lm20-dk and 9,108 on nrf52-qemu, equal before and after.
+
 ## 0.2.2 — 2026-11-29
 
 The package asks for devices-nv ^0.4.1, the release the migrated drivers ask for, and for novo 0.26.3 or later, for the sign extension that the standard library holds.

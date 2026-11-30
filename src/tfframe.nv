@@ -241,10 +241,6 @@ pub fn reader_feed(var r: TfReader, b: Int) -> Int
             return RD_RESP
         drop_first(var r)
 
-// The 16-bit little-endian word at `i` of the frame in the buffer.
-fn word(var r: TfReader, i: Int) -> Int
-    r.buf[i] as Int | (r.buf[i + 1] as Int << 8)
-
 // The three words of a data frame, as the sensor sent them.
 pub @value
 struct TfSample
@@ -255,7 +251,8 @@ struct TfSample
 // The data frame the reader holds.  Only meaningful after `reader_feed`
 // answered `RD_DATA`.
 pub fn sample_of(var r: TfReader) -> TfSample
-    TfSample { dist: word(var r, 2), strength: word(var r, 4), temp: word(var r, 6) }
+    TfSample { dist: bytes.read_u16_le(r.buf, 2), strength: bytes.read_u16_le(r.buf, 4),
+               temp: bytes.read_u16_le(r.buf, 6) }
 
 // The response the reader holds: its ID.
 pub fn resp_id(var r: TfReader) -> Int

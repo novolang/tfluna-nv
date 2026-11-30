@@ -396,10 +396,6 @@ pub fn i2c_setup<B: I2cBus>(bus: B, w: DeviceWiring) -> Bool [hw]
     bus.init(I2C_HZ)
     w.addr != None
 
-// The sixteen-bit little-endian value at `i` of the bytes.
-fn le16(var b: DevBytes, i: Int) -> Int
-    b[i] as Int | (b[i + 1] as Int << 8)
-
 // The temperature register as a signed count of hundredths of a degree, in
 // thousandths: the register is two's complement.
 pub fn temp_of_reg(raw: Int) -> Int
@@ -410,8 +406,9 @@ pub fn block_read<B: I2cBus>(bus: B, w: DeviceWiring) -> ?LunaBlock [hw]
     var b: DevBytes = Vec.new()
     if not dev_bus.wiring_read_into(bus, w, REG_BLOCK, 10, var b)
         return None
-    Some(LunaBlock { dist_cm: le16(var b, 0), amp: le16(var b, 2), temp_milli_c: temp_of_reg(le16(var b, 4)),
-                     tick: le16(var b, 6), err: le16(var b, 8) })
+    Some(LunaBlock { dist_cm: bytes.read_u16_le(b, 0), amp: bytes.read_u16_le(b, 2),
+                     temp_milli_c: temp_of_reg(bytes.read_u16_le(b, 4)),
+                     tick: bytes.read_u16_le(b, 6), err: bytes.read_u16_le(b, 8) })
 
 // The reading a block means, with the TF-Luna's rules for a weak return and
 // the range (`tfframe.reading_of`).
